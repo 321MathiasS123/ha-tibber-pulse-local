@@ -153,7 +153,7 @@ def test_entity_routing_keeps_diagnostics_available_during_meter_outage():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TibberLocalEntity")
     ns = {"CustomFriendlyNameEntity": CoordinatorEntity, "TibberLocalDataUpdateCoordinator": object,
           "EntityDescription": object, "EntityCategory": SimpleNamespace(DIAGNOSTIC="diagnostic"),
-          "ObisCode": Mock(), "NODES_KEY": "nodes", "OBIS_DATA_KEY": "obis_data",
+          "ObisCode": Mock(), "NODES_KEY": "nodes", "OBIS_DATA_KEY": "obis_data", "INTERNAL": "internal",
           "METRICS_KEY": "metrics", "DOMAIN": "tibber_local"}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "__init__.py", "exec"), ns)
     nodes = SimpleNamespace(data={"nodes": {"pdr": 50}}, last_update_success=True)
@@ -177,7 +177,8 @@ def test_battery_estimate_clamps_and_preserves_missing_value(volts, expected):
     getter = extract_method("__init__.py", "TibberLocalDataUpdateCoordinator", "get_sensor_value", {
         "SensorTag": object, "NODES_KEY": "nodes", "METRICS_KEY": "metrics", "OBIS_DATA_KEY": "obis_data",
         "BATTERY_LEVEL_ESTIMATED": "battery_estimated", "BATTERY_MIN_VOLTS": 2.4,
-        "BATTERY_MAX_VOLTS": 3.2, "Number": Number,
+        "BATTERY_MAX_VOLTS": 3.2, "Number": Number, "BATTERY_VOLTAGE_NODE_KEY": "node_battery_voltage",
+        "INTERNAL": "internal",
     })
     c = SimpleNamespace(_get_metric_value_internal=lambda key: volts)
     assert getter(c, SimpleNamespace(section="metrics", key="battery_estimated")) == expected

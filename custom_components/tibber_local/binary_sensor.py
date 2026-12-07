@@ -13,6 +13,7 @@ from .const import (
     BINARY_SENSOR_TYPES,
     NODES_KEY,
     METRICS_KEY,
+    INTERNAL,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -32,6 +33,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             should_add = True
         elif description.tag.section == METRICS_KEY:
             should_add = bool(metrics_values)
+
+        elif description.tag.section == INTERNAL:
+            # internal tags should be always added
+            should_add = True
 
         if should_add:
             entities.append(TibberLocalBinarySensor(coordinator, description))

@@ -1,0 +1,87 @@
+import logging
+from typing import Any
+
+from aiohttp import ClientError
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.restore_state import RestoreEntity
+
+from . import TibberLocalDataUpdateCoordinator, TibberLocalConsoleEntity
+from .const import DOMAIN, CONSOLE_PARAM_WEBSERVER, BRIDGE_WEBSERVER_KEY
+from .tibber_client import TibberConsoleError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
+    coordinator: TibberLocalDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    if BRIDGE_WEBSERVER_KEY in hass.data[DOMAIN]:
+        _LOGGER.debug(f"Bridge BuildIn WebServer toggle already added for another node")
+        return
+
+    if not coordinator.buildin_webserver_toggle:
+        _LOGGER.debug(f"Bridge BuildIn WebServer toggle must be ON - no switch added")
+        return
+
+    a_switch = TibberBridgeWebServerSwitch(coordinator)
+    try:
+        await a_switch.status_read(rethrow_on_error=True)
+    except TibberConsoleError as err:
+        _LOGGER.warning(f"bridge LED: initial read failed - entity will be created anyway: {err}")
+
+    except (ClientError, TimeoutError) as err:
+        _LOGGER.warning(f"bridge LED: bridge console not reachable - entity will be created anyway: {err}")
+
+    async_add_entities([a_switch], update_before_add=False)
+    hass.data[DOMAIN][BRIDGE_WEBSERVER_KEY] = config_entry.entry_id
+
+class TibberBridgeWebServerSwitch(TibberLocalConsoleEntity, RestoreEntity, SwitchEntity):
+    _attr_translation_key = "buildin_webserver"
+
+    def __init__(self, coordinator: TibberLocalDataUpdateCoordinator):
+        super().__init__(coordinator)
+        self._attr_is_on: bool = None
+
+   # ------------------------------------------------------------------------------------------
+    # commands
+    # ------------------------------------------------------------------------------------------
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        try:
+            await self.bridge.console_param_set(CONSOLE_PARAM_WEBSERVER, "TRUE")
+            self._attr_is_on = True
+        except (TibberConsoleError, ClientError, TimeoutError) as err:
+            raise HomeAssistantError(f"Could not switch off the bridge LED: {err}") from err
+
+        self.async_write_ha_state()
+        self._schedule_store()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        try:
+            await self.bridge.console_param_set(CONSOLE_PARAM_WEBSERVER, "FALSE")
+            self._attr_is_on = False
+        except (TibberConsoleError, ClientError, TimeoutError) as err:
+            raise HomeAssistantError(f"Could not switch off the bridge LED: {err}") from err
+
+        self.async_write_ha_state()
+        self._schedule_store()
+
+    # ------------------------------------------------------------------------------------------
+    # internal OPs...
+    # ------------------------------------------------------------------------------------------
+    async def status_read(self, rethrow_on_error: bool = False) -> dict:
+        self._attr_available = True
+        try:
+            self._attr_is_on = (await self.bridge.console_param_get(CONSOLE_PARAM_WEBSERVER)).lower() == "true"
+
+        except BaseException as err:
+            _LOGGER.info(f"led_read(): bridge LED could not read state from bridge console: {type(err).__name__} - {err}")
+            self._attr_available = False
+            self._attr_is_on = None
+            if rethrow_on_error:
+                raise
+
+        finally:
+            pass

@@ -1,14 +1,17 @@
+import asyncio
 import logging
 import time
 from datetime import timedelta
 from numbers import Number
 from typing import Final, Any
 
+from aiohttp import ClientConnectionError, ClientError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ID,
     CONF_HOST,
     CONF_SCAN_INTERVAL,
+    CONF_API_TOKEN,
     CONF_PASSWORD,
     CONF_MODE,
     CONF_DEVICE_ID,
@@ -23,9 +26,13 @@ from homeassistant.helpers import entity_registry, device_registry as device_reg
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.event import async_track_time_interval, async_call_later
-from homeassistant.helpers.typing import UNDEFINED
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+try:
+    from homeassistant.helpers.typing import Undefined as HA_UNDEFINED  # type: ignore[attr-defined]
+except ImportError:
+    from homeassistant.helpers.typing import UNDEFINED as HA_UNDEFINED
 #from homeassistant.util import slugify
+
 
 from smllib.sml import ObisCode
 
@@ -35,6 +42,7 @@ from .const import (
 
     CONF_NODE_NUMBER,
     CONF_USE_POLLING,
+    CONF_WRITE_CONSOLE,
     CONF_IGNORE_READING_ERRORS,
 
     DEFAULT_USE_POLLING,
@@ -47,6 +55,8 @@ from .const import (
     OBIS_DATA_KEY,
     NODES_KEY,
     METRICS_KEY,
+    INTERNAL,
+    INTERNAL_UPDATING,
     NODE_METRICS_CLASSIC,
     NODE_METRIC_PREFIX,
     NODE_METRIC_MAP_CLASSIC,
@@ -55,22 +65,30 @@ from .const import (
     SensorTag,
     UNKNOWN_SERIAL,
 
+    BATTERY_VOLTAGE_NODE_KEY,
     NODE_METRICS_2026_09,
     IR_METRICS_2026_09,
     HUB_METRICS_2026_09,
     CLASSIC_HUB_METRIC_MAP,
     BATTERY_MIN_VOLTS,
     BATTERY_MAX_VOLTS,
-    BATTERY_LEVEL_ESTIMATED
+    BATTERY_LEVEL_ESTIMATED,
+    BATTERY_LOW_THRESHOLD,
+    BATTERY_LOW_TIMEOUT,
+    EVENT_BATTERY_LOW,
+    CONSOLE_STORE_DELAY_SECONDS,
+
+    BRIGDE_LIGHT_KEY,
+    BRIDGE_WEBSERVER_KEY,
 )
 from .entity import CustomFriendlyNameEntity
-from .tibber_client import TibberLocalBridge
+from .tibber_client import TibberLocalBridge, gen_log_list, TibberConsoleError
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: Final = [Platform.BINARY_SENSOR, Platform.SENSOR]
+PLATFORMS: Final = [Platform.BINARY_SENSOR, Platform.SWITCH, Platform.LIGHT, Platform.SENSOR]
 WEBSOCKET_WATCHDOG_INTERVAL: Final = timedelta(seconds=10)
-MASKED_KEYS: Final = ("host", "password")
+MASKED_KEYS: Final = ("host", "password", "api_token")
 
 def mask_map(d: dict) -> dict:
     # returns a copy - so we will never modify the data of the config_entry itself
@@ -179,7 +197,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
     _LOGGER.info(f"async_setup_entry(): Starting TibberLocal - ConfigEntry: {mask_map(dict(config_entry.as_dict()))}")
 
     if DOMAIN not in hass.data:
-        value = "UNKOWN"
+        value = "UNKNOWN"
         hass.data.setdefault(DOMAIN, {"manifest_version": value})
 
     # if polling is NOT enabled - we will use of the websocket implementation...
@@ -214,8 +232,18 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry):
         if DOMAIN in hass.data and config_entry.entry_id in hass.data[DOMAIN]:
             coordinator = hass.data[DOMAIN][config_entry.entry_id]
             coordinator.stop_watchdog()
+            await coordinator.bridge.ws_console_close_and_prepare_to_terminate()
             await coordinator.bridge.ws_close_and_prepare_to_terminate()
             hass.data[DOMAIN].pop(config_entry.entry_id)
+
+            # check if the current removed config_entry has added
+            # the WebServer toggle or the LED light
+            if hass.data[DOMAIN].get(BRIDGE_WEBSERVER_KEY) == config_entry.entry_id:
+                hass.data[DOMAIN].pop(BRIDGE_WEBSERVER_KEY)
+
+            if hass.data[DOMAIN].get(BRIGDE_LIGHT_KEY) == config_entry.entry_id:
+                hass.data[DOMAIN].pop(BRIGDE_LIGHT_KEY)
+
     return unload_ok
 
 async def entry_update_listener(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
@@ -231,7 +259,10 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             super().__init__(hass, _LOGGER, name=DOMAIN)
         else:
             self._host = config_entry.data[CONF_HOST]
-            the_pwd = config_entry.data[CONF_PASSWORD]
+            the_pwd = config_entry.data.get(CONF_PASSWORD, None)
+            the_token = config_entry.data.get(CONF_API_TOKEN, None)
+            if the_token is None and the_pwd is None:
+                raise ConfigEntryNotReady("ConfigEntry require a API-Token or the bridge admin password")
 
             # support for systems where node != 1
             self.node_num = int(config_entry.data.get(CONF_NODE_NUMBER, 1))
@@ -250,13 +281,22 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             # ignore parse errors is only in the OPTIONS (not part of the initial setup)
             ignore_parse_errors = bool(config_entry.data.get(CONF_IGNORE_READING_ERRORS, False))
 
+            write_console = bool(config_entry.data.get(CONF_WRITE_CONSOLE, False))
+
+            # when the console can be accessed and if there i a working API-Token we
+            # can add a toggle for the build-in WebServer - allow to toggle it OFF
+            self.buildin_webserver_toggle = False
+            if the_token is not None and len(the_token) > 0 and write_console:
+                self.buildin_webserver_toggle = True
+
             # the communication_mode is not "adjustable" via the options - it will be only set during the
             # initial configuration phase - so we read it from the config_entry.data ONLY!
             com_mode = int(config_entry.data.get(CONF_MODE, MODE_3_SML_1_04))
 
-            self.bridge = TibberLocalBridge(host=self._host, pwd=the_pwd, websession=async_get_clientsession(hass),
-                                            node_num=self.node_num, com_mode=com_mode,
-                                            options={"ignore_parse_errors": ignore_parse_errors},
+            self.bridge = TibberLocalBridge(host=self._host, api_token=the_token, pwd=the_pwd,
+                                            websession=async_get_clientsession(hass), node_num=self.node_num,
+                                            com_mode=com_mode, options={"ignore_parse_errors": ignore_parse_errors,
+                                                                        "allow_console_writes": write_console},
                                             coordinator=self)
 
             self.name = config_entry.title
@@ -275,8 +315,11 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             # currently the main differences in the new FW are in the metadata handling
             # calling self.bridge.check_and_apply_fw_version() will evaluate if the NEW
             # fw is active
+            self._battery_low_timer: asyncio.TimerHandle | None = None
+            self._battery_low_notified = False
+            self._battery_voltage: float | None = None
             self._use_classic = True
-            self._integration_update_interval_in_seconds = config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+            self._integration_update_interval_in_seconds = int(config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
             self._meter_max_age = 2 * self._integration_update_interval_in_seconds
             update_interval = None if self._use_websocket_in_config else timedelta(seconds=self._integration_update_interval_in_seconds)
             super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=update_interval)
@@ -289,7 +332,8 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _async_update_nodes(self):
         await self.bridge.updated_tibber_nodes_if_needed()
-        return {NODES_KEY: self.bridge._nodes_data}
+        return {NODES_KEY: self.bridge._nodes_data,
+                INTERNAL: {INTERNAL_UPDATING: await self.bridge.is_datastream_alive()}}
 
     async def call_later_update_device_registry(self, now:Any):
         if not self._update_device_registry_is_running:
@@ -357,6 +401,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
     def stop_watchdog(self, event=None):
         self._stopped = True
         self._cancel_meter_timeout()
+        self._async_stop_battery_monitor()
         if hasattr(self, "_watchdog") and self._watchdog is not None:
             self._watchdog()
             self._watchdog = None
@@ -451,6 +496,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         # we must check if the new FW is active (and we must use the adjusted URLs
         _LOGGER.debug(f"init_on_load(): check the working URLs")
         await self.bridge.check_and_apply_fw_version()
+
         self._use_classic = self.bridge.use_classic
 
         bridge_data = self.bridge._obis_values
@@ -471,7 +517,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                 _LOGGER.warning(f"init_on_load(): caused {type(exception).__name__} - {exception}")
 
         if _LOGGER.isEnabledFor(logging.INFO):
-            _LOGGER.info(f"init_on_load(): after init - found OBIS entries: '{tibber_client.gen_log_list(bridge_data)}'")
+            _LOGGER.info(f"init_on_load(): after init - found OBIS entries: '{gen_log_list(bridge_data)}'")
 
         # was the init successful ?!
         if use_websocket:
@@ -583,14 +629,16 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                 return meta_dict[sensor_key]
         return None
 
-    def _get_metric_value_internal(self, sensor_key: str):
-        if self.data is None:
-            return None
+    def _get_metric_value_internal(self, sensor_key: str, meta_dict: dict = None):
+        if meta_dict is None:
+            if self.data is None:
+                return None
+            meta_dict = self.data.get(METRICS_KEY, {})
 
         # getting the data...
-        meta_dict = self.data.get(METRICS_KEY, {})
         if meta_dict is not None and len(meta_dict) > 0:
-            if self._use_classic:
+            use_classic_keys = NODE_METRICS_CLASSIC in meta_dict or HUB_METRICS_CLASSIC in meta_dict
+            if use_classic_keys:
                 node_status = meta_dict.get(NODE_METRICS_CLASSIC, {})
                 hub_attachments = meta_dict.get(HUB_METRICS_CLASSIC, {})
             else:
@@ -606,7 +654,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
 
             if sensor_key.startswith(HUB_METRIC_PREFIX):
                 classic_hub_key = sensor_key.removeprefix(HUB_METRIC_PREFIX)
-                if self._use_classic:
+                if use_classic_keys:
                     if classic_hub_key in hub_attachments:
                         return hub_attachments.get(classic_hub_key)
                 else:
@@ -660,7 +708,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         if tag.section == METRICS_KEY:
             if tag.key == BATTERY_LEVEL_ESTIMATED:
                 # special handling for self-calculated battery level ESTIMATE
-                bat_volts = self._get_metric_value_internal("node_battery_voltage")
+                bat_volts = self._get_metric_value_internal(BATTERY_VOLTAGE_NODE_KEY)
                 if bat_volts and isinstance(bat_volts, Number):
                     ratio = (bat_volts - BATTERY_MIN_VOLTS) / (BATTERY_MAX_VOLTS - BATTERY_MIN_VOLTS)
                     return round(max(0.0, min(1.0, ratio)) * 100)
@@ -679,7 +727,91 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
 
             return self._get_string_internal(tag.key)
 
+        if tag.section == INTERNAL:
+            internal_dict = (self.nodes_coordinator.data or {}).get(INTERNAL, {})
+            if tag.key in internal_dict:
+                return internal_dict[tag.key]
+            else:
+                _LOGGER.info(f"get_sensor_value() could not find '{tag.key}' in INTERNAL: {internal_dict}")
         return None
+
+    def on_bridge_meta_data(self, meta_data: dict | None) -> None:
+        """Update the battery voltage for monitoring."""
+        if meta_data is not None:
+            voltage = self._get_metric_value_internal(BATTERY_VOLTAGE_NODE_KEY, meta_dict=meta_data)
+            if voltage is not None:
+                self.hass.loop.call_soon_threadsafe(self._async_check_battery_voltage, voltage)
+
+    @callback
+    def _async_check_battery_voltage(self, voltage: float | None) -> None:
+        """Monitor battery voltage and schedule a low-battery event."""
+        if self._stopped:
+            return
+        if voltage is None:
+            self._async_reset_battery_monitor()
+            return
+
+        # only track the voltage if available...
+        self._battery_voltage = voltage
+
+        # Battery recovered
+        if voltage >= BATTERY_LOW_THRESHOLD:
+            self._async_reset_battery_monitor()
+            return
+
+        # Already notified during this low-battery episode
+        if self._battery_low_notified:
+            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - already notified during this low-battery episode")
+            return
+
+        # Timer already running
+        if self._battery_low_timer is not None:
+            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - timer already running")
+            return
+
+        # Start monitoring
+        self._battery_low_timer = self.hass.loop.call_later(BATTERY_LOW_TIMEOUT, self._async_battery_timer_expired)
+        _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - starting timer for {BATTERY_LOW_TIMEOUT} seconds")
+
+    @callback
+    def _async_battery_timer_expired(self) -> None:
+        """Fire an event if the battery is still low."""
+
+        self._battery_low_timer = None
+        voltage = self._battery_voltage
+
+        if voltage is None or voltage >= BATTERY_LOW_THRESHOLD:
+            _LOGGER.debug(f"_async_battery_timer_expired(): voltage '{voltage}' is above threshold '{BATTERY_LOW_THRESHOLD}' - not firing event")
+            return
+
+        self._battery_low_notified = True
+        self.hass.bus.async_fire(
+            EVENT_BATTERY_LOW,
+            {
+                "entry_id": self._config_entry.entry_id,
+                "config_entry_id": self._config_entry.entry_id,
+                "voltage": voltage,
+                "threshold": BATTERY_LOW_THRESHOLD,
+                "duration": BATTERY_LOW_TIMEOUT,
+            },
+        )
+        _LOGGER.debug(f"_async_battery_timer_expired(): voltage '{voltage}' -> event fired")
+
+    @callback
+    def _async_reset_battery_monitor(self) -> None:
+        """Reset battery monitoring."""
+        if self._battery_low_timer is not None:
+            self._battery_low_timer.cancel()
+            self._battery_low_timer = None
+            _LOGGER.debug(f"_async_reset_battery_monitor(): voltage '{self._battery_voltage}' is above threshold '{BATTERY_LOW_THRESHOLD}' - resetting battery monitor")
+
+        self._battery_low_notified = False
+
+    @callback
+    def _async_stop_battery_monitor(self) -> None:
+        """Stop battery monitoring during coordinator shutdown."""
+        self._async_reset_battery_monitor()
+        self._battery_voltage = None
 
 
 class TibberLocalEntity(CustomFriendlyNameEntity):
@@ -689,7 +821,7 @@ class TibberLocalEntity(CustomFriendlyNameEntity):
             self, coordinator: TibberLocalDataUpdateCoordinator, description: EntityDescription
     ) -> None:
         self._tibber_coordinator = coordinator
-        super().__init__(coordinator.nodes_coordinator if description.tag.section == NODES_KEY else coordinator)
+        super().__init__(coordinator.nodes_coordinator if description.tag.section in (NODES_KEY, INTERNAL) else coordinator)
         if description.entity_category != EntityCategory.DIAGNOSTIC:
             self.obis = ObisCode(description.key)
         self.entity_description = description
@@ -730,7 +862,7 @@ class TibberLocalEntity(CustomFriendlyNameEntity):
         If has_entity_name is True, this returns device.name + self.name
         """
         name = self.name
-        if name is UNDEFINED:
+        if name is HA_UNDEFINED:
             name = None
 
         if not self.has_entity_name or not (device_entry := self.device_entry):
@@ -750,3 +882,61 @@ class TibberLocalEntity(CustomFriendlyNameEntity):
             name = f"{name} [{self.obis.obis_short}]"
 
         return name
+
+
+class TibberLocalConsoleEntity(CustomFriendlyNameEntity):
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
+
+    def __init__(self, coordinator: TibberLocalDataUpdateCoordinator):
+        super().__init__(coordinator)
+        self.coordinator = coordinator
+        self.bridge = coordinator.bridge
+        self._cancel_store = None
+
+    @property
+    def device_info(self) -> dict:
+        return self.coordinator.get_device_info()
+
+    @property
+    def unique_id(self):
+        """Return a unique ID to use for this entity."""
+        if self.coordinator.use_conf_entry_title_in_ids:
+            return f"{DOMAIN}.{self.coordinator.config_entry.title}_{self._attr_translation_key}".lower()
+        else:
+            return f"tibber_local_uid_{self.coordinator.device_id}_{self._attr_translation_key}".lower()
+
+    # ------------------------------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------------------------------
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+    async def async_will_remove_from_hass(self) -> None:
+        await super().async_will_remove_from_hass()
+        # do not lose a pending flash write when HA stops or the integration is reloaded
+        if self._cancel_store is not None:
+            self._cancel_store()
+            self._cancel_store = None
+            await self._async_store()
+
+    # ------------------------------------------------------------------------------------------
+    # persist to flash (debounced)
+    # ------------------------------------------------------------------------------------------
+    @callback
+    def _schedule_store(self) -> None:
+        if self._cancel_store is not None:
+            self._cancel_store()
+        self._cancel_store = async_call_later(self.hass, CONSOLE_STORE_DELAY_SECONDS, self._async_store_later)
+
+    async def _async_store_later(self, _now) -> None:
+        self._cancel_store = None
+        await self._async_store()
+
+    async def _async_store(self) -> None:
+        try:
+            await self.bridge.console_param_store()
+            _LOGGER.debug(f"{self.platform.domain}._async_store(): Settings stored in bridge flash")
+        except (TibberConsoleError, ClientError, TimeoutError) as err:
+            _LOGGER.warning(f"{self.platform.domain}._async_store(): Could not store settings in bridge flash: {err}")

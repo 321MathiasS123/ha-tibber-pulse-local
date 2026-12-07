@@ -1,7 +1,8 @@
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Callable
 
 from homeassistant.components.binary_sensor import BinarySensorEntityDescription
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntityDescription,
@@ -26,7 +27,9 @@ MANUFACTURE: Final = "Tibber"
 DEFAULT_NAME: Final = "ltibber"
 DEFAULT_HOST: Final = "tibber-bridge"
 DEFAULT_PWD: Final = ""
+DEFAULT_API_TOKEN: Final = ""
 DEFAULT_USE_POLLING: Final = False
+DEFAULT_WRITE_CONSOLE: Final = False
 DEFAULT_SCAN_INTERVAL: Final = 10
 
 CONFIG_VERSION: Final = 2
@@ -35,6 +38,7 @@ CONFIG_MINOR_VERSION: Final = 2
 CONF_NODE_NUMBER: Final = "node_num"
 CONF_USE_POLLING: Final = "use_polling"
 CONF_OBIS_CODES: Final = "obis_codes"
+CONF_WRITE_CONSOLE: Final = "write_console"
 CONF_IGNORE_READING_ERRORS: Final = "ignore_errors"
 DEFAULT_NODE_NUMBER: Final = 1
 
@@ -46,20 +50,28 @@ MODE_3_SML_1_04: Final = 3
 MODE_10_ImpressionsAmbient : Final= 10
 MODE_11_ImpressionsIR: Final = 11
 MODE_99_PLAINTEXT: Final = 99
+#MODE_TIBBER_PARSER: Final = 9999
+
 ENUM_MODES: Final = [
     MODE_0_AutoScanMode,
     MODE_1_IEC_62056_21,
     MODE_2_Logarex,
     MODE_3_SML_1_04,
     MODE_10_ImpressionsAmbient,
-    MODE_11_ImpressionsIR
+    MODE_11_ImpressionsIR,
+    #MODE_TIBBER_PARSER,
 ]
 
-ENUM_IMPLEMENTATIONS: Final = [MODE_3_SML_1_04, MODE_10_ImpressionsAmbient, MODE_99_PLAINTEXT]
+ENUM_IMPLEMENTATIONS: Final = [MODE_3_SML_1_04, MODE_10_ImpressionsAmbient, MODE_99_PLAINTEXT]#, MODE_TIBBER_PARSER]
+
+BRIGDE_LIGHT_KEY: Final = "bridge_led_key"
+BRIDGE_WEBSERVER_KEY: Final = "bridge_webserver_key"
 
 OBIS_DATA_KEY: Final = "obis_data"
 METRICS_KEY: Final = "metrics"
 NODES_KEY: Final = "nodes"
+INTERNAL: Final = "internal"
+INTERNAL_UPDATING: Final = "updating"
 
 UNKNOWN_SERIAL: Final = "UNKNOWN_SERIAL"
 
@@ -72,13 +84,15 @@ OBIS_KEY_ALIASES: Final = {
     "01004c0700ff": ["01003d0700ff", "01003d07ffff", "01003e0700ff", "01004b0700ff"],
 }
 
+BATTERY_VOLTAGE_NODE_KEY: Final = "node_battery_voltage"
+
 NODE_METRICS_CLASSIC: Final = "node_status"
 HUB_METRICS_CLASSIC: Final = "hub_attachments"
 NODE_METRIC_PREFIX: Final = "node_"
 HUB_METRIC_PREFIX: Final = "hub_"
 
 NODE_METRIC_MAP_CLASSIC: Final = {
-    "node_battery_voltage": ["battery_voltage", "node_battery_voltage"],
+    BATTERY_VOLTAGE_NODE_KEY: ["battery_voltage", "node_battery_voltage"],
     "node_temperature": ["temperature", "node_temperature"],
     "node_avg_rssi": ["avg_rssi", "node_avg_rssi"],
     "node_avg_lqi": ["avg_lqi", "node_avg_lqi"],
@@ -101,6 +115,10 @@ BATTERY_LEVEL_ESTIMATED: Final = "battery_estimated"
 # PURLY GUESSED VALUES!!
 BATTERY_MAX_VOLTS: Final = 3.2
 BATTERY_MIN_VOLTS: Final = 2.4
+
+BATTERY_LOW_THRESHOLD: Final = 2.5         # min voltage...
+BATTERY_LOW_TIMEOUT: Final = 2 * 60 * 60   # 2 hours - we will not notify again if the battery is still low and the timer is running
+EVENT_BATTERY_LOW: Final = "tibber_local_battery_low"
 
 # the content of the classic metrics node
 # "hub_attachments": {
@@ -127,13 +145,114 @@ CLASSIC_HUB_METRIC_MAP: Final = {
 #    "compression_error_readings_count": "",
 }
 
+CONSOLE_PARAM_BRIGHT: Final         = 18 # led_bright: inverse divisor, 1 = brightest, 8 = default, 255 = darkest
+CONSOLE_PARAM_COLOR: Final          = 31 # bespoke_led_color: "r,g,b"
+CONSOLE_PARAM_USECUSTOMCOLOR: Final = 32 # led_color_ondemand: TRUE = bespoke color, FALSE = firmware status color
+
+CONSOLE_PARAM_WEBSERVER: Final      = 39 # webserver_force_enable
+# the console client refuses every other parameter (so secrets like certificates/keys are never read)
+CONSOLE_ALLOWED_PARAMS: Final = {CONSOLE_PARAM_BRIGHT, CONSOLE_PARAM_COLOR, CONSOLE_PARAM_USECUSTOMCOLOR, CONSOLE_PARAM_WEBSERVER}
+CONSOLE_STORE_DELAY_SECONDS: Final = 30 # 120 # debounce 'param_store' (flash write) after LED changes
+
+# app_params:
+# ---------------------------------------------------
+# 51 mqtt_watchdog_timeout_s               : 43200
+# 96 ota_enable_mods                       : true (Enable OTA for loadable modules named in the manifest)
+
+# iot_hub_events_params:
+# ---------------------------------------------------
+# 46 enable_hub_events                     : true
+
+# bridge_led_params:
+# ---------------------------------------------------
+# 18 led_bright                            : 8
+# 31 bespoke_led_color                     : '0,255,255' 9 bytes.
+# 32 led_color_ondemand                    : false
+
+# efr_params:
+# ---------------------------------------------------
+# 16 ota_enable_hub                        : true (Enable OTA for efr32 hub chip.)
+# 17 ota_enable_node                       : true (Enable OTA for efr32 node chips.)
+# 19 warp_log_forward_log_tag              : false (Treat node remote log tags as local log tags)
+# 20 wire_log_forward_log_tag              : false (Treat hub remote log tags as local log tags)
+# 28 efr_watchdog_timeout_s                : 60 (Timeout for EFR32 hub watchdog to trigger.)
+# 29 ota_enable_node_auto_distribute       : true (Automatically distribute new OTA to all nodes.)
+# 35 node_timeout_ms                       : 120000 (Timeout for node to respond before is going to be set to offline.)
+# 79 efr_enable_channel_migration          : true (Enable channel migration on EFR32 hub.)
+# 80 efr_clamp_pf_error_bits_ignore        : 16 (Ignore specific clamp error bits related to power factor validation. (bitmask of METER_CLAMP_ERROR_BIT_* bits))
+# 81 mains_adc_history_size                : 0 (Depth of the mains-sense ADC history ring. 0 disables mains ADC storage. Resized at runtime.)
+
+# ota_coordinator_params:
+# ---------------------------------------------------
+# 13 ota_poll_int_ms                       : 3600000 (Poll interval for checking for new firmware updates from server)
+# 14 ota_enable                            : true (Enable OTA updates polling)
+# 24 update_url                            : 'https://tibber-xxxxxxxxxxx.amazonaws.com' truncated 88 bytes. (URL to fetch firmware updates from)
+# 30 ota_update_int_ms                     : 60000 (Interval for re/trying to update firmware)
+# 15 ota_enable_esp32                      : true (Enable OTA for main esp32 chip)
+# 45 esp32_ota_req_kb                      : 0 (Partial HTTP download chunk size in KB (0 = disabled))
+
+# pairing_params:
+# ---------------------------------------------------
+# 3  ap_force                              : false
+# 4  power_cycles                          : 0
+
+# webserver_params:
+# ---------------------------------------------------
+# 33 webserver_password                    : '********' (Password for local webserver)
+# 39 webserver_force_enable                : true (Force enable webserver, outside of service mode)
+# 53 webserver_keep_alive_enable           : true (Enable keep alive for webserver)
+
+# webapp_params:
+# ---------------------------------------------------
+# 21 ota_enable_hub_web                    : true (Enable OTA updates for the webapp)
+
+# iot_metrics_params:
+# ---------------------------------------------------
+# 34 send_metrics_time_period              : 120000000
+
+# cli_params:
+# ---------------------------------------------------
+# 50 smart_cli_mode                        : false (Enable smart CLI mode for terminal (Up/Down arrow for history, Tab for completion))
+
+# log_syslog_params:
+# ---------------------------------------------------
+# 52 syslog_server                       * : 'xxx.xxx.xxx.xxx:5514' 18 bytes. (Syslog server address:port. Empty to disable.)
+
+# power_on_params:
+# ---------------------------------------------------
+# 36 factory_reset_charge_upper            : 65535
+# 37 factory_reset_charge_lower            : 500
+
+# network_params:
+# ---------------------------------------------------
+# 1  ssid                                * : 'xxxxxxxxxxxxxxx' y bytes.
+# 2  psk                                 * : '********'
+# 22 hostname                              : 'Bridgee2aa2c40' 14 bytes.
+# 25 ap_ssid                               : 'Tibber Bridge' 13 bytes.
+# 26 ap_password                           : 'xxxx-xxxx' 9 bytes.
+# 27 ap_channel                            : 6
+
+# mqtt_params:
+# ---------------------------------------------------
+# 5  ca_cert                             * : '\n-----BEGIN CERTIFICATE-----\nMII...' truncated 1733 bytes.
+# 6  certificate                         * : '-----BEGIN CERTIFICATE-----\nMII...' truncated 1220 bytes.
+# 7  private_key                         * : '********'
+# 8  mqtt_url                            * : 'xxxxxxxxxxxxxxxxxxxxxx.amazonaws.com' 42 bytes.
+# 9  mqtt_topic                          * : '$aws/rules/ingest_tibber_bridge_data/tibber-bridge' truncated 91 bytes.
+# 10 mqtt_topic_sub                      * : 'tibber-bridge/XXXXXXXXXXXXXXXXXXXXXX' truncated 54 bytes.
+# 11 mqtt_port                             : '' 0 bytes.
+# 12 mqtt_valid                          * : true
+# 42 mqtt_client_id                        : 'xxxxxxxxxxxx' 12 bytes.
+# 78 unpair_detect_threshold               : 10
+
+
 @dataclass(frozen=True)
 class SensorTag:
     key: str
     section: str
     divide_by_1000: bool = False
     aliases: list[str] | None = None
-
+    #should_add: Callable | None = None
 
 @dataclass(frozen=True)
 class ExtSensorEntityDescription(SensorEntityDescription):
@@ -522,8 +641,8 @@ SENSOR_TYPES = [
 
     # node-status data
     ExtSensorEntityDescription.from_tag(
-        tag=SensorTag(key="node_battery_voltage", section=METRICS_KEY),
-        name="node_battery_voltage",
+        tag=SensorTag(key=BATTERY_VOLTAGE_NODE_KEY, section=METRICS_KEY),
+        name=BATTERY_VOLTAGE_NODE_KEY,
         suggested_display_precision=3,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         icon="mdi:battery",
@@ -755,6 +874,13 @@ BINARY_SENSOR_TYPES = [
         name="available",
         icon="mdi:lan-connect",
         icon_off="mdi:lan-disconnect",
+        entity_category=EntityCategory.DIAGNOSTIC
+    ),
+    ExtBinarySensorEntityDescription.from_tag(
+        tag=SensorTag(key=INTERNAL_UPDATING, section=INTERNAL),
+        name=INTERNAL_UPDATING,
+        icon="mdi:check-circle-outline",
+        icon_off="mdi:alert-circle-outline",
         entity_category=EntityCategory.DIAGNOSTIC
     ),
 ]

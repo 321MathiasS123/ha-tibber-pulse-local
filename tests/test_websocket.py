@@ -30,6 +30,9 @@ def client(monkeypatch):
         "MODE_1_IEC_62056_21", "MODE_2_Logarex", "MODE_3_SML_1_04",
         "MODE_10_ImpressionsAmbient", "MODE_11_ImpressionsIR", "MODE_99_PLAINTEXT",
         "ENUM_IMPLEMENTATIONS", "OBIS_DATA_KEY", "METRICS_KEY",
+        "INTERNAL", "INTERNAL_UPDATING", "CONSOLE_ALLOWED_PARAMS",
+        "CONSOLE_PARAM_BRIGHT", "CONSOLE_PARAM_COLOR", "CONSOLE_PARAM_USECUSTOMCOLOR",
+        "CONSOLE_PARAM_WEBSERVER",
     }
     tree = ast.parse((SOURCE / "const.py").read_text())
     assignments = [n for n in tree.body if isinstance(n, ast.AnnAssign)
@@ -259,7 +262,7 @@ def test_firmware_response_selects_matching_endpoints(client, status, body, clas
 
 def test_release_metadata_and_source_syntax():
     manifest = json.loads((SOURCE / "manifest.json").read_text())
-    assert manifest["version"] == "2026.11.2.1"
+    assert manifest["version"] == "2026.12.4"
     assert manifest["domain"] == "tibber_local"
     assert manifest["requirements"] == ["smllib>=1.7"]
     for path in SOURCE.rglob("*.py"):

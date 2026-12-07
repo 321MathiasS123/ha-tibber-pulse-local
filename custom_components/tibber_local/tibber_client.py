@@ -5,10 +5,10 @@ import random
 import re
 import time
 import base64
-from asyncio import CancelledError
-from typing import Final
-
 import aiohttp
+from asyncio import CancelledError
+from numbers import Number
+from typing import Final, Any
 from aiohttp import ClientConnectionError, ClientResponseError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -29,6 +29,10 @@ from .const import (
     ENUM_IMPLEMENTATIONS,
     OBIS_DATA_KEY,
     METRICS_KEY,
+    INTERNAL,
+    INTERNAL_UPDATING,
+    CONSOLE_ALLOWED_PARAMS,
+    #MODE_TIBBER_PARSER
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,6 +43,9 @@ MAX_RETRY_DELAY: Final = 10 #1.2
 # 'UNITS' maps the sml unit-code to its name - here we need the opposite direction [some names are used by
 # multiple codes - like 'm³' - so we build it reversed: the first (lowest) code wins, as it did before]
 UNIT_CODE_BY_NAME: Final = {a_name: a_code for a_code, a_name in reversed(UNITS.items())}
+
+# the new ws console will contain ANSI color codes...
+_ANSI_COLOR_RE: Final = re.compile(r"\x1b\[[0-9;]*m")
 
 def gen_log_list(obis_values:dict)-> list:
     a_list = []
@@ -75,6 +82,14 @@ def clean_host(host_input):
             return f"{parsed.hostname}:{parsed.port}"
         else:
             return parsed.hostname
+
+
+class TibberConsoleError(Exception):
+    """A bridge console command did not succeed. code '0x1' = invalid value, '0x2' = unknown parameter."""
+    def __init__(self, cmd: str, code: str | None, detail: str | None = None):
+        self.cmd = cmd
+        self.code = code
+        super().__init__(f"console command '{cmd}' failed: {detail or ('error code ' + code if code else 'unknown error')}")
 
 
 class TibberLocalBridge:
@@ -149,19 +164,28 @@ class TibberLocalBridge:
     # _communication_mode 'MODE_3_SML_1_04' is the initially implemented mode (reading binary sml data)...
     # 'all' other modes have to be implemented... also it could be that the bridge does
     # not return a value for param_id=27
-    def __init__(self, host, pwd, websession, node_num: int = 1, com_mode: int = MODE_3_SML_1_04, options: dict = None, coordinator: DataUpdateCoordinator = None):
+    def __init__(self, host, pwd, websession, node_num: int = 1, com_mode: int = MODE_3_SML_1_04,
+                 options: dict = None, coordinator: DataUpdateCoordinator = None, api_token=None):
         self._use_classic = True
+
+        if pwd is None and api_token is None:
+            raise Exception('api_token AND pwd is None')
 
         if websession is not None:
             a_host = clean_host(host)
-            _LOGGER.info(f"restarting TibberLocalBridge integration... for host: '{a_host}' node: '{node_num}' com_mode: '{com_mode}' with options: {options}")
             self.web_session = websession
-
-            enc = base64.b64encode(f"admin:{pwd}".encode('utf-8')).decode('utf-8')
-            self.basic_auth_for_header = f"Basic {enc}"
-            self.REQ_HEADERS_BASIC_AUTH = {
-                "Authorization": self.basic_auth_for_header
-            }
+            if api_token is not None and len(api_token) > 0:
+                self.REQ_HEADERS_BASIC_AUTH = {
+                    "Authorization": f"Bearer {api_token}"
+                }
+                _LOGGER.info(f"restarting TibberLocalBridge integration with 'API-TOKEN' for host: '{a_host}' node: '{node_num}' com_mode: '{com_mode}' with options: {options}")
+            else:
+                enc = base64.b64encode(f"admin:{pwd}".encode('utf-8')).decode('utf-8')
+                self.basic_auth_for_header = f"Basic {enc}"
+                self.REQ_HEADERS_BASIC_AUTH = {
+                    "Authorization": self.basic_auth_for_header
+                }
+                _LOGGER.info(f"restarting TibberLocalBridge integration with 'PASSWORD' for host: '{a_host}' node: '{node_num}' com_mode: '{com_mode}' with options: {options}")
 
             # the final URL's for data & metrics will be "auto-detected" via 'check_and_apply_fw_version'
             self.url_data = None
@@ -176,7 +200,13 @@ class TibberLocalBridge:
             self.url_metrics_2026_09: Final = f"http://{a_host}/node_metrics.json?node_id={node_num}"
             self.url_test: Final = f"http://{a_host}/test.json"
             self.url_status: Final = f"http://{a_host}/status.json"
+            # only supported since FW 2062-0e596b9c
+            self.url_modules: Final = f"http://{a_host}/modules.json"
             self._test_data = None
+
+            # undocumented bridge console (used for the LED parameters)
+            self.url_console: Final = f"http://{a_host}/console.json"
+            self.url_console_ws: Final = f"ws://{a_host}/console_ws"
 
             # still existing also in new FW...
             self.url_mode: Final = f"http://{a_host}/node_params.json?node_id={node_num}"
@@ -187,7 +217,7 @@ class TibberLocalBridge:
             self.node_number = node_num
 
             # websocket stuff...
-            self.url_ws: Final = f"ws://{a_host}/ws"
+            self.url_ws = f"ws://{a_host}/ws"
             self.url_ws_host: Final = a_host
 
         # The 'self.node_device_id' will be needed if multiple pulses are connected to the
@@ -210,17 +240,31 @@ class TibberLocalBridge:
         self._ws_metrics_task: asyncio.Task | None = None
         self._ws_LAST_NEW_DATA_NOTIFY = 0
 
+        self.ws_console_supported = False
+        self._a_console_task = None
+        self.ws_console_connected = False
+        self._ws_console_obj = None
+        self._ws_console_LAST_UPDATE = 0
+        self._ws_console_msg_buffer_lock = asyncio.Lock()
+        self._ws_console_msk_flush_task: asyncio.Task | None = None
+        self._ws_console_msg_byte_buffer = bytearray()
+        self._ws_console_pending_data = None
+
         self._com_mode = com_mode
         self.ignore_parse_errors = False
-        if options is not None and "ignore_parse_errors" in options:
-            self.ignore_parse_errors = options["ignore_parse_errors"]
+        self.allow_console_writes = False
+        if options is not None:
+            if "ignore_parse_errors" in options:
+                self.ignore_parse_errors = options["ignore_parse_errors"]
+            if "allow_console_writes" in options:
+                self.allow_console_writes = options["allow_console_writes"]
+
         self._metrics_update_is_running = False
         self._LAST_METRICS_UPDATE = 0
         self._metrics_data = {}
         self._nodes_data = {}
         self._obis_values = {}
         self._last_meter_data_update = 0
-        #self._obis_values_by_short = {}
 
         self._fallback_usage_counter = 0
         self._use_fallback_by_default = False
@@ -228,6 +272,13 @@ class TibberLocalBridge:
             self.MAX_READ_RETRIES = 5
         else:
             self.MAX_READ_RETRIES = 1
+
+        # main-data-change-observer...
+        self._DATA_TRACKER_lock = asyncio.Lock()
+        self._DATA_TRACKER = {}
+
+        # the bridge is a small ESP32 - we never send console commands in parallel
+        self._console_lock = asyncio.Lock()
 
         self._coordinator = coordinator
 
@@ -260,23 +311,68 @@ class TibberLocalBridge:
             return False
 
     async def check_and_apply_fw_version(self):
-        use_new_fw_code = False
+        is_1794_or_higher = False
+        is_2062_or_higher = False
+        avail_modules = []
         if await self._check_api_endpoint(self.url_test):
             if self._test_data is not None and "esp32_fw_v" in self._test_data:
                 fw_version_str = self._test_data.get("esp32_fw_v")
                 _LOGGER.debug(f"_check_and_apply_fw_version(): extracted esp32 FW version: {fw_version_str} - {self._test_data}")
                 try:
+                    fw_int_code = int(fw_version_str.split("-")[0])
                     # the first fw we are aware of that use the new URLs is 1794-03b6cbaf
-                    if int(fw_version_str.split("-")[0]) > 1793:
-                        use_new_fw_code = True
+                    if fw_int_code >= 1794:
+                        is_1794_or_higher = True
+
+                    # with 2062-0e596b9c the bridge support
+                    # 1. console via websocket
+                    # 2. auth via an api-token!
+                    if fw_int_code >= 2062:
+                        is_2062_or_higher = True
+
                 except BaseException as exc:
                     _LOGGER.debug(f"_check_and_apply_fw_version() could not extract fw number from '{fw_version_str}' - {type(exc).__name__}: {exc}")
 
-        if use_new_fw_code:
-            _LOGGER.debug(f"_check_and_apply_fw_version(): RESULT using 2026_09-FW code")
-            self._use_classic = False
+        # NO implementation of a working 'reading' parser...
+        # if is_2062_or_higher:
+        #     # we check the installed modules...
+        #     self._test_data = None
+        #     if await self._check_api_endpoint(self.url_modules):
+        #         if self._test_data is not None and "modules" in self._test_data:
+        #             for a_module in self._test_data["modules"]:
+        #                 avail_modules.append(a_module.get("name", "UNKNOWN-MODULE"))
+        #         if len(avail_modules) > 0:
+        #             _LOGGER.debug(f"check_and_apply_fw_version(): found installed modules: {avail_modules}")
+        #         else:
+        #             _LOGGER.debug(f"check_and_apply_fw_version(): NO additional installed MODULES found")
+
+        self.url_ws = f"ws://{self.url_ws_host}/ws"
+        self.ws_console_supported = False
+        if is_1794_or_higher:
+            # since fw1794 we have new URLs that we must use...
             self.url_data = self.url_data_2026_09
             self.url_metrics = self.url_metrics_2026_09
+            # and we use the self implemented websocket...
+            self._use_classic = False
+            if is_2062_or_higher:
+                # for 2026 we can use again the classic websocket impl...
+                self._use_classic = True
+
+                # but we can use a more specific ws URL
+                # self.url_ws: Final = f"ws://{a_host}/ws?kind=raw,reading,ct&[node=1|euid=xxxxxxx]
+                # &node=N should be useful for our parser when more than one node is connected, since
+                # then the parsing for the euid should be obsolete (could same some cpu time)
+                if "meter_parser" in avail_modules:
+                    self.url_ws = f"{self.url_ws}?kind=reading&node={self.node_number}"
+                else:
+                    self.url_ws = f"{self.url_ws}?kind=raw&node={self.node_number}"
+
+                # and the console will be reachable via an own WebSocket...
+                self.ws_console_supported = True
+                _LOGGER.debug(f"_check_and_apply_fw_version(): RESULT using 2026_12-FW code")
+            else:
+                _LOGGER.debug(f"_check_and_apply_fw_version(): RESULT using 2026_09-FW code")
+
         else:
             _LOGGER.debug(f"_check_and_apply_fw_version(): RESULT using CLASSIC-FW code")
             self._use_classic = True
@@ -400,6 +496,7 @@ class TibberLocalBridge:
     async def read_tibber_local(self, mode: int, retry_count: int, log_payload: bool = False):
         if self.url_data is None:
             await self.check_and_apply_fw_version()
+
         _LOGGER.debug(f"read_tibber_local(): start[{retry_count}] - mode: {mode} request: {self.url_data}")
         # on init we wait up to 60 seconds till we get a reply from the bridge (when HA is starting, plenty of
         # requests are running...
@@ -417,6 +514,11 @@ class TibberLocalBridge:
                         plaintext_payload = await res.text(errors="ignore")
                         await self.mode_99_read_plaintext(plaintext_payload, retry_count, log_payload)
 
+                    # elif mode == MODE_TIBBER_PARSER:
+                    #     # how to fetch data from pulse?
+                    #     json_dict = None
+                    #     await self.mode_reading(json_dict, log_payload)
+
                     if _LOGGER.isEnabledFor(logging.DEBUG):
                         _LOGGER.debug(f"read_tibber_local: after[{retry_count}] read - found OBIS entries: '{gen_log_list(self._obis_values)}'")
                 else:
@@ -429,6 +531,50 @@ class TibberLocalBridge:
                 raise
             except BaseException as exc:
                 _LOGGER.warning(f"access to bridge failed with exception: {type(exc).__name__} - {exc}")
+
+    def _verify_obis_reading(self, entry: SmlListEntry, new_ts):
+        # the external caller is responsible for locking the _DATA_TRACKER, so we don't need to lock here
+        # since the lockicg/unlocking while calling _verify_obis_reading() in loops is too expensive!
+        try:
+            if isinstance(entry.value, Number):
+                new_val = float(entry.value)
+                tracker_obj = self._DATA_TRACKER.get(entry.obis.obis_short)
+                if tracker_obj is None:
+                    self._DATA_TRACKER[entry.obis.obis_short] = {"value": new_val, "ts": new_ts}
+                elif new_val != tracker_obj["value"]:
+                    self._DATA_TRACKER[entry.obis.obis_short] = {"value": new_val, "ts": new_ts}
+
+        except Exception as exc:
+            _LOGGER.debug(f"_verify_obis_reading(): could not verify OBIS reading for entry: {entry} - Exception: {type(exc).__name__} - {exc}")
+
+    async def is_datastream_alive(self, delay:int=1800) -> bool:
+        # we consider the datastream alive, if we have received a new OBIS reading in the last 30 minutes
+        async with self._DATA_TRACKER_lock:
+            if len(self._DATA_TRACKER) == 0:
+                return False
+
+            now_ts = time.time()
+            for a_tracker_obj in self._DATA_TRACKER.values():
+                # so soon as one of the tracked obis values has changed in the past 30min...
+                if (now_ts - a_tracker_obj["ts"]) < delay:
+                    #_LOGGER.info(f"updated: {a_tracker_obj} - {self._DATA_TRACKER}")
+                    return True
+
+        return False
+
+    async def _finalize_sml_list(self, a_sml_list:list[SmlListEntry]):
+        if len(a_sml_list) > 0:
+            self._obis_values = {}
+            new_ts = time.time()
+            async with self._DATA_TRACKER_lock:
+                for entry in a_sml_list:
+                    self._obis_values[entry.obis] = entry
+                    # we keep track of the last read value for this OBIS code, so we can detect
+                    # changes in the main-data-change-observer
+                    self._verify_obis_reading(entry, new_ts)
+
+            self._last_meter_data_update = time.monotonic()
+            #_LOGGER.debug(f"{self._obis_values}")
 
     async def mode_99_read_plaintext(self, plaintext: str, retry_count: int, log_payload: bool):
         try:
@@ -508,13 +654,7 @@ class TibberLocalBridge:
                     if not self.ignore_parse_errors:
                         _LOGGER.info(f"mode_99_read_plaintext(): {type(e).__name__} - {e}")
 
-            if len(temp_obis_values) > 0:
-                self._obis_values = {}
-                #self._obis_values_by_short = {}
-                for entry in temp_obis_values:
-                    self._obis_values[entry.obis] = entry
-                    #self._obis_values_by_short[entry.obis.obis_short] = entry
-                self._last_meter_data_update = time.monotonic()
+            await self._finalize_sml_list(temp_obis_values)
 
         except Exception as exc:
             if not self.ignore_parse_errors:
@@ -552,9 +692,7 @@ class TibberLocalBridge:
         else:
             _LOGGER.debug(f"mode_10_read_json_impressions_ambient(): unexpected payload: {data}")
 
-        if len(temp_obis_values) > 0:
-            self._obis_values = temp_obis_values
-            self._last_meter_data_update = time.monotonic()
+        await self._finalize_sml_list(list(temp_obis_values.values()))
 
     async def mode_03_read_sml(self, payload: bytes, retry_count: int, log_payload: bool):
         # for whatever reason, the data that can be read from the TibberPulse Webserver is
@@ -607,12 +745,8 @@ class TibberLocalBridge:
                         _LOGGER.debug(f"Exception {a_source_exc} while 'sml_frame.get_obis()' (frame parsing did not work either) - payload: {payload}")
 
                 # if we have a list of SML entries, we can process them
-                if sml_list is not None and len(sml_list) > 0:
-                    self._obis_values = {}
-                    for entry in sml_list:
-                        self._obis_values[entry.obis] = entry
-                        #self._obis_values_by_short[entry.obis.obis_short] = entry
-                    self._last_meter_data_update = time.monotonic()
+                if sml_list is not None:
+                    await self._finalize_sml_list(sml_list)
 
         except (CrcError, BaseException) as exc:
             if not self.ignore_parse_errors:
@@ -623,6 +757,76 @@ class TibberLocalBridge:
 
             # check, if we should retry...
             await self._check_for_retry_read(mode=MODE_3_SML_1_04, retry_count=retry_count)
+
+    # async def mode_00_read_tibber_parsed(self, data: dict, log_payload: bool):
+    #     # obj = {"eui": "xxxxxxxxxxxxx", "model": "xxxx", "decoded_as": "sml", "meter_id": "XXXXXXXXX",
+    #     #        "meter_type": None, "version_id": None, "meter_brand": "XXX", "meter_time_ms": None,
+    #     #        "p_import_w": 3172.000, "p_export_w": 0.000,
+    #     #        "q_import_var": None, "q_export_var": None,
+    #     #        "voltage_v": [None, None, None],
+    #     #        "current_a": [None, None, None],
+    #     #        "p_phase_w": [None, None, None],
+    #     #        "frequency_hz": None,
+    #     #        "e_import_wh": zzzzzz, "e_export_wh": zzzzzz,
+    #     #        "eq_import_varh": None, "eq_export_varh": None,
+    #     #        "flags": xx, "fixups_applied": 0, "data_interval_ms": 3000}
+    #     if data is not None:
+    #         if log_payload:
+    #             _LOGGER.debug(f"mode_reading payload: {data}")
+    #
+    #         if self.node_device_id is not None and "eui" in data and (data.get("eui", "") != self.node_device_id):
+    #             _LOGGER.debug(f"mode_reading(): eui mismatch! read: {data.get("eui", "")} but expected: {self.node_device_id}")
+    #             return
+    #
+    #         def build_sml_list_entries(obj: dict[str, Any]) -> list[SmlListEntry]:
+    #             """Generate list[SmlListEntry] from non-None fields using 12-char hex OBIS codes."""
+    #             entries: list[SmlListEntry] = []
+    #
+    #             # (obj_key, 12-char hex obis, dlms_unit, scaler)
+    #             # DLMS units: W = 27, Wh = 30, Hz = 44
+    #             hex_mappings: list[tuple[str, str, int | None, int | None]] = [
+    #                 ("p_import_w", "0100010700ff", 27, 0),
+    #                 ("p_export_w", "0100020700ff", 27, 0),
+    #                 ("e_import_wh", "0100010800ff", 30, -1),
+    #                 ("e_export_wh", "0100020800ff", 30, -1),
+    #                 ("frequency_hz", "01000e0700ff", 44, 0),
+    #             ]
+    #
+    #             def _make_entry(obis_hex_str: str, value: Any, *, unit: int | None = None, scaler: int | None = None, status: int | None = None,) -> SmlListEntry:
+    #                 entry = SmlListEntry()
+    #                 entry.obis = ObisCode(obis_hex_str)
+    #                 entry.status = status
+    #                 entry.unit = unit
+    #                 entry.scaler = scaler
+    #                 entry.value = value
+    #                 return entry
+    #
+    #             for key, obis_hex, unit, scaler in hex_mappings:
+    #                 val = obj.get(key)
+    #                 if val is not None:
+    #                     stored_val = int(round(val)) if isinstance(val, float) and scaler == 0 else val
+    #                     entries.append(_make_entry(obis_hex, stored_val, unit=unit, scaler=scaler))
+    #
+    #             # Per-phase L1 / L2 / L3 hex OBIS mappings (channel increments by 0x15 = 21 per phase)
+    #             # Voltage: 0x20 (32), 0x35 (53), 0x4a (74) -> unit V = 35
+    #             # Current: 0x1f (31), 0x34 (52), 0x49 (73) -> unit A = 33
+    #             # Power:   0x15 (21), 0x2a (42), 0x3f (63) -> unit W = 27
+    #             phase_specs = [
+    #                 ("voltage_v", 0x20, 35),
+    #                 ("current_a", 0x1F, 33),
+    #                 ("p_phase_w", 0x15, 27),
+    #             ]
+    #             for field_name, base_hex_ch, unit in phase_specs:
+    #                 for idx, phase_val in enumerate(obj.get(field_name) or []):
+    #                     if phase_val is not None:
+    #                         ch = base_hex_ch + idx * 0x15
+    #                         obis_hex = f"0100{ch:02x}0700ff"
+    #                         stored_val = int(round(phase_val)) if isinstance(phase_val, float) else phase_val
+    #                         entries.append(_make_entry(obis_hex, stored_val, unit=unit, scaler=0))
+    #
+    #             return entries
+    #
+    #         await self._finalize_sml_list(build_sml_list_entries(data))
 
     async def _check_for_retry_read(self, mode: int, retry_count: int):
         if retry_count < self.MAX_READ_RETRIES:
@@ -661,6 +865,9 @@ class TibberLocalBridge:
             _LOGGER.warning(f"updated_tibber_metrics_if_needed(): access to bridge failed with exception: {type(exc).__name__} - {exc}")
 
         finally:
+            if self._coordinator is not None:
+                self._coordinator.on_bridge_meta_data(self._metrics_data)
+
             # we also mark failed attempts - so a bridge that does not provide any metrics will not be
             # requested with every update cycle
             self._LAST_METRICS_UPDATE = time.time()
@@ -727,7 +934,7 @@ class TibberLocalBridge:
             return False
 
         text_head = text_data[:separator_pos + 1]
-        _LOGGER.debug(f"_ws_handle_text_message(): WSMsgType.TEXT head: {text_head}")
+        #_LOGGER.debug(f"_ws_handle_text_message(): WSMsgType.TEXT head: {text_head}")
         topic, msg_for_device_id = TibberLocalBridge._ws_parse_header_string(text_head)
 
         if self.node_device_id is not None and self.node_device_id != msg_for_device_id:
@@ -746,6 +953,16 @@ class TibberLocalBridge:
         if topic is None:
             _LOGGER.warning(f"_ws_dispatch_payload(): {source_type.name} topic '{topic}'/mode_'{self._com_mode}' in: {raw_payload}")
             return False
+
+        if source_type == aiohttp.WSMsgType.TEXT and "reading" == topic.lower() and isinstance(body, str):
+            # looks like the new FW that also can return reading
+            try:
+                #await self.mode_00_read_tibber_parsed(json.loads(body), log_payload=False)
+                _LOGGER.info(f"_ws_dispatch_payload(): {source_type.name} 'mode_00_read_tibber_parsed' not implemented YET")
+                return False
+            except Exception as e:
+                _LOGGER.warning(f"_ws_dispatch_payload(): {source_type.name} 'mode_reading' caused {type(e).__name__} [{body}] {e}")
+                return False
 
         if self._com_mode == MODE_3_SML_1_04 and source_type == aiohttp.WSMsgType.BINARY and "sml" in topic.lower():
             if not isinstance(body, bytes):
@@ -790,7 +1007,278 @@ class TibberLocalBridge:
             _LOGGER.warning(f"_ws_dispatch_payload(): {source_type.name} topic '{topic}'/mode_'{self._com_mode}' in: {raw_payload}")
         return False
 
+
+    @staticmethod
+    def _console_check(cmd: str, output: str) -> str:
+        if output is None:
+            raise TibberConsoleError(cmd, "console_check was called with 'None'")
+
+        if "executed successfully" in output:
+            return output
+
+        match = re.search(r"error code: (0x[0-9a-fA-F]+)", output)
+        raise TibberConsoleError(cmd, match.group(1) if match else None)
+
+    # ----------------------------------------------------------------------------------------------
+    # Bridge console ('POST /console.json', multipart field 'cmd', plaintext answer).
+    # ----------------------------------------------------------------------------------------------
+    async def _console_via_post(self, cmd: str) -> str:
+        with aiohttp.MultipartWriter("form-data") as mp_writer:
+            part = mp_writer.append(cmd)
+            part.set_content_disposition("form-data", name="cmd")
+
+        async with self._console_lock:
+            async with self.web_session.post(self.url_console, data=mp_writer, headers=self.REQ_HEADERS_BASIC_AUTH,
+                                             ssl=False, timeout=aiohttp.ClientTimeout(total=10)) as response:
+                response.raise_for_status()
+                return await response.text()
+
+    async def _console_via_ws(self, cmd: str):
+        async with self._console_lock:
+            if await self._check_console_ws_connection():
+                if self._ws_console_obj is not None:
+                    _data_ready = self._console_ws_reset_future()
+                    await self._ws_console_obj.send_bytes(f"{cmd}\n".encode("ascii"))
+                    try:
+                        cmd_response = await asyncio.wait_for(asyncio.shield(_data_ready), timeout=3)
+                        return cmd_response
+                    except TimeoutError:
+                        if not _data_ready.done():
+                            _data_ready.cancel()
+                        return None
+            return None
+
+    async def _console(self, cmd: str) -> str:
+        if self.ws_console_supported:
+            response = await self._console_via_ws(cmd)
+            if not response:
+                raise TibberConsoleError(cmd, None, "no response from bridge console")
+            if match := re.search(r"error code: (0x[0-9a-fA-F]+)", response):
+                raise TibberConsoleError(cmd, match.group(1))
+            return response
+        else:
+            # before esp32_fw_v 2062-0e596b9c we have a POST-based
+            # console...
+            return await self._console_via_post(cmd)
+
+    async def console_param_get(self, param_id: int) -> str:
+        if param_id not in CONSOLE_ALLOWED_PARAMS:
+            raise ValueError(f"console_param_get(): parameter {param_id} is not allowed")
+
+        cmd = f"param_get {param_id}"
+        response = await self._console(cmd)
+        match = None
+
+        if response is not None:
+            if self.ws_console_supported:
+                # expected: '<prompt> param_get 18\nled_bright (18):\n8\n<prompt>'
+                match = re.search(rf"^\w+ \({param_id}\):\s*\n(.*?)\n\$", response, re.S | re.M)
+            else:
+                output = self._console_check(cmd, response)
+                # expected: '<prompt> param_get 18\nled_bright (18):\n8\nCommand 'param_get 18' executed successfully'
+                match = re.search(rf"^\w+ \({param_id}\):\s*\n(.*?)\n\s*Command '", output, re.S | re.M)
+
+        if match is None:
+            raise TibberConsoleError(cmd, None, "unexpected answer format")
+        ret_val = match.group(1).strip()
+
+        _LOGGER.debug(f"console_param_get(): {cmd} -> {ret_val}")
+        return ret_val
+
+    async def console_param_set(self, param_id: int, value: str):
+        if self.allow_console_writes:
+            if param_id not in CONSOLE_ALLOWED_PARAMS:
+                raise ValueError(f"console_param_set(): parameter {param_id} is not allowed")
+
+            value = str(value)
+            if not re.fullmatch(r"[A-Za-z0-9,]+", value):
+                raise ValueError(f"console_param_set(): invalid value '{value}'")
+
+            cmd = f"param_set {param_id} {value}"
+            response = await self._console(cmd)
+            if self.ws_console_supported:
+                # todo: check write result...
+                pass
+            else:
+                self._console_check(cmd, response)
+            _LOGGER.debug(f"console_param_set(): {cmd} - OK")
+        else:
+            _LOGGER.debug(f"console_param_set(): not allowed by config")
+
+    async def console_param_store(self):
+        if self.allow_console_writes:
+            cmd = "param_store"
+            response = await self._console(cmd)
+            if self.ws_console_supported:
+                # todo: check write result...
+                pass
+            else:
+                self._console_check(cmd, response)
+            _LOGGER.debug(f"console_param_store(): OK")
+        else:
+            _LOGGER.debug(f"console_param_store(): not allowed by config")
+
+
+    # ----------------------------------------------------------------------------------------------
+    # CONSOLE websocket implementation from here...
+    # ----------------------------------------------------------------------------------------------
+    def _console_ws_reset_future(self) -> asyncio.Future:
+        # Cancel any prior unresolved future so an old waiter doesn't get stale data
+        if self._ws_console_pending_data is not None and not self._ws_console_pending_data.done():
+            self._ws_console_pending_data.cancel()
+
+        self._ws_console_pending_data = asyncio.get_running_loop().create_future()
+        return self._ws_console_pending_data
+
+    def _console_ws_resolve_data(self, payload) -> None:
+        future = self._ws_console_pending_data
+        if future is not None and not future.done():
+            future.set_result(payload)
+
+    async def _check_console_ws_connection(self):
+        if self.ws_console_connected and self._ws_console_obj is not None:
+            return True
+
+        _LOGGER.debug(f"check_console_ws(): we need to connect to the console websocket...")
+        if self._coordinator is not None:
+            # we might/should/MUST move this to the _coordinator!
+            self._a_console_task = self._coordinator._config_entry.async_create_background_task(self._coordinator.hass, self.ws_console_connect(), "ws_console_connection")
+            _LOGGER.debug(f"check_console_ws(): started console ws task: {self._a_console_task}")
+
+            if self._a_console_task is not None:
+                _data_ready = self._console_ws_reset_future()
+                try:
+                    ws_connect_response = await asyncio.wait_for(asyncio.shield(_data_ready), timeout=5)
+                except TimeoutError:
+                    if not _data_ready.done():
+                        _data_ready.cancel()
+                    return False
+
+                if ws_connect_response.strip() == "$":
+                    _LOGGER.debug(f"check_console_ws(): we are connected...")
+                    return True
+
+        return False
+
+    async def ws_console_connect(self):
+        try:
+            async with self.web_session.ws_connect(self.url_console_ws, headers=self.REQ_HEADERS_BASIC_AUTH, compress=0) as ws:
+                self.ws_console_connected = True
+                self._ws_console_obj = ws
+                _LOGGER.info(f"ws_console_connect(): connected to websocket: {self.url_console_ws}")
+                async for msg in ws:
+                    self._ws_console_LAST_UPDATE = time.time()
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        if isinstance(msg.data, (bytes, bytearray)) and len(msg.data) > 0:
+                            async with self._ws_console_msg_buffer_lock:
+                                #_LOGGER.warning("ws_console raw binary: %r (hex=%s)", msg.data, bytes(msg.data).hex())
+                                self._ws_console_msg_byte_buffer.extend(msg.data)
+                            await self._ws_console_schedule_flush(0.1)
+
+                    elif msg.type == aiohttp.WSMsgType.TEXT:
+                        _LOGGER.warning(f"ws_console_connect(): read TEXT data {msg.data}")
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        _LOGGER.debug(f"ws_console_connect(): received: {msg}")
+                        break
+
+        except ClientResponseError as cre:
+            if hasattr(cre, "status") and cre.status == 404:
+                _LOGGER.info(f"ws_console_connect(): Could not connect to websocket at {self.url_console_ws} - [HTTP:404]")
+                self.ws_console_supported = False
+            else:
+                _LOGGER.error(f"ws_console_connect(): Could not connect to websocket: {type(cre).__name__} - {cre}")
+        except ClientConnectionError as err:
+            _LOGGER.error(f"ws_console_connect(): Could not connect to websocket: {type(err).__name__} - {err}")
+        except asyncio.TimeoutError as time_exc:
+            _LOGGER.debug(f"ws_console_connect(): TimeoutError: No WebSocket message received within timeout period: {type(time_exc).__name__} - {time_exc}")
+        except CancelledError as canceled:
+            _LOGGER.debug(f"ws_console_connect(): Terminated? - {type(canceled).__name__} - {canceled}")
+        except BaseException as x:
+            _LOGGER.error(f"ws_console_connect(): !!! {type(x).__name__} - {x}")
+
+        _LOGGER.debug(f"ws_console_connect(): -- END HAS REACHED --")
+        try:
+            await self.ws_console_close(ws)
+        except UnboundLocalError as is_unbound:
+            _LOGGER.debug(f"ws_console_connect(): skipping ws_close() (since ws is unbound)")
+        except BaseException as e:
+            _LOGGER.error(f"ws_console_connect(): Error while calling ws_close(): {type(e).__name__} - {e}")
+
+        self.ws_console_connected = False
+        self._ws_console_obj = None
+        return None
+
+    def _ws_console_cancel_flush_timer(self) -> None:
+        if self._ws_console_msk_flush_task is not None and not self._ws_console_msk_flush_task.done():
+            self._ws_console_msk_flush_task.cancel()
+        self._ws_console_msk_flush_task = None
+
+    async def _ws_console_schedule_flush(self, delay: float = 0.3) -> None:
+        self._ws_console_cancel_flush_timer()
+        self._ws_console_msk_flush_task = asyncio.create_task(self._ws_console_flush_after_delay(delay))
+
+    async def _ws_console_flush_after_delay(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self._ws_console_flush_buffer()
+        except CancelledError:
+            # A newer binary message arrived before `delay` elapsed; timer was reset.
+            raise
+
+    async def _ws_console_flush_buffer(self) -> None:
+        async with self._ws_console_msg_buffer_lock:
+            if not self._ws_console_msg_byte_buffer:
+                return
+
+            complete_bytes = bytes(self._ws_console_msg_byte_buffer)
+            self._ws_console_msg_byte_buffer.clear()
+            self._ws_console_msk_flush_task = None
+
+        decoded = complete_bytes.decode("utf-8", errors="ignore")
+        # thanks a lot tibber, for including ASCII color codes in the ws responses...
+        text_data = _ANSI_COLOR_RE.sub("", decoded)
+
+        # finally notify the listener for our console command
+        self._console_ws_resolve_data(text_data)
+        _LOGGER.debug(f"_ws_console_flush_buffer(): (simplified output) {" ".join(text_data.split())}")
+
+    async def ws_console_close(self, ws):
+        """Close the WebSocket connection cleanly."""
+        if self.ws_console_supported:
+            _LOGGER.debug(f"ws_console_close(): called")
+            self.ws_console_connected = False
+            if ws is not None:
+                try:
+                    await ws.close()
+                    _LOGGER.debug(f"ws_console_close(): connection closed successfully")
+                except BaseException as e:
+                    _LOGGER.info(f"ws_console_close(): Error closing WebSocket connection: {type(e).__name__} - {e}")
+                finally:
+                    ws = None
+                    self._ws_console_obj = None
+            else:
+                _LOGGER.debug(f"ws_console_close(): No active WebSocket connection to close (ws is None)")
+
+    async def ws_console_close_and_prepare_to_terminate(self):
+        if self.ws_console_supported:
+            try:
+                if self._ws_console_obj is not None:
+                    await self.ws_console_close(self._ws_console_obj)
+                    await asyncio.sleep(1)
+                    if not self.ws_console_connected and self._ws_console_obj is None:
+                        _LOGGER.debug(f"ws_console_close_and_prepare_to_terminate(): completed! -- ALL iS FINE --")
+                    else:
+                        _LOGGER.debug(f"ws_console_close_and_prepare_to_terminate(): completed, but ws_console_connected: {self.ws_console_connected} | ws_console_obj: {self._ws_console_obj}")
+
+            except UnboundLocalError as is_unbound:
+                _LOGGER.debug(f"ws_console_close_and_prepare_to_terminate(): skipping (since ws is unbound) {type(is_unbound).__name__} - {is_unbound}")
+            except BaseException as e:
+                _LOGGER.error(f"ws_console_close_and_prepare_to_terminate(): Error: {type(e).__name__} - {e}")
+
+
+    # ----------------------------------------------------------------------------------------------
     # websocket implementation from here...
+    # ----------------------------------------------------------------------------------------------
     async def ws_connect(self):
         # make sure we have run the FW detection...
         if self.url_data is None:
@@ -863,6 +1351,7 @@ class TibberLocalBridge:
 
                     if msg.type == aiohttp.WSMsgType.BINARY:
                         try:
+                            #_LOGGER.info(f"-> {msg.data}")
                             new_data_arrived = await self._ws_handle_binary_message(msg.data)
                         except Exception as e:
                             _LOGGER.debug(f"ws_connect_classic(): Could not read WSMsgType.BINARY from: {msg} - caused {type(e).__name__} {e}")
@@ -920,7 +1409,7 @@ class TibberLocalBridge:
             request = (
                 f"GET /ws HTTP/1.1\r\n"
                 f"Host: {self.url_ws_host}\r\n"
-                f"Authorization: {self.basic_auth_for_header}\r\n"
+                f"Authorization: {self.REQ_HEADERS_BASIC_AUTH["Authorization"]}\r\n"
                 "\r\n"
             )
             writer.write(request.encode("utf-8"))
@@ -1055,11 +1544,6 @@ class TibberLocalBridge:
                 return
             self._coordinator._schedule_meter_timeout()
         if self._ws_debounced_update_task is not None and not self._ws_debounced_update_task.done():
-            # an already scheduled task will pick up the latest data by itself...
-            # so there is no need to cancel it
-            #self._ws_debounced_update_task.cancel()
-            # there is already a data debouncer running, so we simply wait, till that
-            # one is doing the job...
             return
         else:
             self._ws_debounced_update_task = asyncio.create_task(self._ws_debounce_coordinator_update())

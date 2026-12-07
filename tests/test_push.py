@@ -65,6 +65,8 @@ def push_setup(client, monkeypatch):
         "__init__", "init_on_load", "start_watchdog", "stop_watchdog", "_cancel_meter_timeout",
         "_schedule_meter_timeout", "_meter_data_expired", "async_request_refresh", "async_refresh",
         "_check_for_ws_task_and_cancel_if_running", "_async_watchdog_check", "_async_update_data", "_async_update_nodes",
+        "_async_stop_battery_monitor", "_async_reset_battery_monitor", "_async_check_battery_voltage",
+        "_async_battery_timer_expired", "on_bridge_meta_data", "_get_metric_value_internal",
     }
     tree = ast.parse((SOURCE / "__init__.py").read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef)
@@ -83,7 +85,16 @@ def push_setup(client, monkeypatch):
         "EVENT_HOMEASSISTANT_STOP": "stop", "EVENT_HOMEASSISTANT_STARTED": "started",
         "WEBSOCKET_WATCHDOG_INTERVAL": timedelta(seconds=10),
         "OBIS_DATA_KEY": client.OBIS_DATA_KEY, "METRICS_KEY": client.METRICS_KEY,
-        "NODES_KEY": "nodes",
+        "NODES_KEY": "nodes", "INTERNAL": "internal", "INTERNAL_UPDATING": "updating",
+        "CONF_API_TOKEN": "api_token", "CONF_WRITE_CONSOLE": "write_console", "asyncio": asyncio,
+        "gen_log_list": client.gen_log_list,
+        "BATTERY_VOLTAGE_NODE_KEY": "node_battery_voltage", "NODE_METRICS_CLASSIC": "node_status",
+        "HUB_METRICS_CLASSIC": "hub_attachments", "NODE_METRIC_PREFIX": "node_",
+        "NODE_METRIC_MAP_CLASSIC": {"node_battery_voltage": ["battery_voltage", "node_battery_voltage"]},
+        "HUB_METRIC_PREFIX": "hub_", "NODE_METRICS_2026_09": "node", "IR_METRICS_2026_09": "ir",
+        "HUB_METRICS_2026_09": "hub", "CLASSIC_HUB_METRIC_MAP": {},
+        "BATTERY_LOW_THRESHOLD": 2.5, "BATTERY_LOW_TIMEOUT": 7200,
+        "EVENT_BATTERY_LOW": "tibber_local_battery_low",
         "UpdateFailed": type("UpdateFailed", (Exception,), {}),
         "TibberLocalBridge": client.TibberLocalBridge, "tibber_client": client,
         "async_get_clientsession": lambda hass: session, "async_call_later": later,
@@ -98,6 +109,8 @@ def push_setup(client, monkeypatch):
     )
     hass = SimpleNamespace(bus=SimpleNamespace(async_listen_once=listen_once), data={},
                            config_entries=SimpleNamespace(async_update_entry=Mock()))
+    hass.loop = SimpleNamespace(call_soon_threadsafe=lambda fn, *args: fn(*args), call_later=Mock())
+    hass.bus.async_fire = Mock()
 
     def make(polling=False):
         entry.data["use_polling"] = polling
