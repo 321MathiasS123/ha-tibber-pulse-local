@@ -183,3 +183,24 @@ def test_console_writes_remain_opt_in(client):
         await b.console_param_store()
         b._console.assert_not_awaited()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_metrics_battery_monitor_failure_never_blocks_later_metric_updates(client, fails):
+    async def scenario():
+        response = SimpleNamespace(raise_for_status=Mock(), json=AsyncMock(return_value={"node": {"battery_voltage": 3.0}}))
+        context = AsyncMock()
+        context.__aenter__.return_value = response
+        b = bridge(client, SimpleNamespace(get=Mock(return_value=context)))
+        b.url_metrics = b.url_metrics_2026_09
+        b._coordinator = SimpleNamespace(on_bridge_meta_data=Mock(side_effect=ValueError("odd metrics") if fails else None))
+        b._LAST_METRICS_UPDATE = 0
+        await b.updated_tibber_metrics_if_needed()
+        assert not b._metrics_update_is_running and b._LAST_METRICS_UPDATE > 0
+        b._coordinator.on_bridge_meta_data.assert_called_once_with({"node": {"battery_voltage": 3.0}})
+        b.web_session.get = Mock(side_effect=aiohttp.ClientError("down"))
+        b._LAST_METRICS_UPDATE = 0
+        await b.updated_tibber_metrics_if_needed()
+        assert not b._metrics_update_is_running
+        b._coordinator.on_bridge_meta_data.assert_called_once()
+    asyncio.run(scenario())

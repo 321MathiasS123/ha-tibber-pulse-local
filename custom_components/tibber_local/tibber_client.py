@@ -845,6 +845,7 @@ class TibberLocalBridge:
             return
 
         self._metrics_update_is_running = True
+        metrics_ok = False
         try:
             if self.url_metrics is None:
                 await self.check_and_apply_fw_version()
@@ -853,6 +854,7 @@ class TibberLocalBridge:
                 res.raise_for_status()
                 try:
                     self._metrics_data = await res.json()
+                    metrics_ok = True
                     if log_payload:
                         _LOGGER.debug(f"updated_tibber_metrics_if_needed(): metrics response: {self._metrics_data}")
                 except CancelledError:
@@ -865,13 +867,17 @@ class TibberLocalBridge:
             _LOGGER.warning(f"updated_tibber_metrics_if_needed(): access to bridge failed with exception: {type(exc).__name__} - {exc}")
 
         finally:
-            if self._coordinator is not None:
-                self._coordinator.on_bridge_meta_data(self._metrics_data)
-
             # we also mark failed attempts - so a bridge that does not provide any metrics will not be
             # requested with every update cycle
             self._LAST_METRICS_UPDATE = time.time()
             self._metrics_update_is_running = False
+
+        # fork: battery monitoring must never block later metric updates or fail a meter update
+        if metrics_ok and self._coordinator is not None:
+            try:
+                self._coordinator.on_bridge_meta_data(self._metrics_data)
+            except Exception as exc:
+                _LOGGER.debug(f"updated_tibber_metrics_if_needed(): battery monitor update failed: {type(exc).__name__} - {exc}")
 
     async def updated_tibber_nodes_if_needed(self, log_payload: bool = False):
         # The diagnostics coordinator owns the interval, serialization and failures.
