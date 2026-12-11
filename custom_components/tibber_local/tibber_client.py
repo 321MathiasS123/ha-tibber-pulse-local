@@ -13,6 +13,7 @@ from aiohttp import ClientConnectionError, ClientResponseError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from smllib import SmlStreamReader
+from smllib.sml_frame import SmlFrame
 from smllib.const import UNITS
 from smllib.errors import CrcError, SmlLibException
 from smllib.sml import SmlListEntry, ObisCode
@@ -98,6 +99,14 @@ class TibberLocalBridge:
     # matches OBIS codes with only one dot ('1-0:1.8(...)' or '1-0:1.8*255(...)') - the optional
     # '*f' part is kept in its own group, so the missing '.e' is inserted at the right position
     TWO_DIGIT_CODE_PATTERN: re.Pattern = re.compile(r'^([^.]*\.[^.]*?)(\*[^.(]*)?(\(.*$)')
+
+    # SML telegrams that the bridge cuts off (seen with ESP 2064: always after 512 of 660 bytes)
+    # still hold the leading list entries (energy counters, power, voltages, ...).
+    SML_FRAME_START: Final = b'\x1b\x1b\x1b\x1b\x01\x01\x01\x01'
+    SML_FRAME_END: Final = b'\x1b\x1b\x1b\x1b\x1a'
+    SML_LIST_ENTRY_START: Final = b'\x77\x07\x01'
+    SML_UNIT_WH: Final = 30
+    TRUNCATED_MAX_COUNTER_STEP_WH: Final = 1000.0
 
     def obis_hex_from_parts(obis_src: list, do_log_output: bool) -> str | None:
         """Convert the regex parts 'a-b:c.d.e*f' into the 12 char hex OBIS code smllib expects."""
@@ -694,6 +703,60 @@ class TibberLocalBridge:
 
         await self._finalize_sml_list(list(temp_obis_values.values()))
 
+    def _salvage_truncated_sml(self, payload) -> list[SmlListEntry] | None:
+        """Use the complete list entries of an SML telegram that was cut off before its end.
+
+        Such a telegram has no end sequence and no CRC, so it is only used when every value in it
+        fits the last complete telegram: same OBIS codes, same unit and scaler, and energy counters
+        that did not go down or jump. Values that were cut off keep their last reading.
+        Returns None when the telegram can't be used.
+        """
+        if not isinstance(payload, (bytes, bytearray)) or not payload.startswith(self.SML_FRAME_START):
+            return None
+        if self.SML_FRAME_END in payload:
+            return None
+
+        previous_values = self._obis_values
+        if not previous_values:
+            return None
+
+        entry_starts = []
+        pos = 0
+        while (pos := payload.find(self.SML_LIST_ENTRY_START, pos)) != -1:
+            entry_starts.append(pos)
+            pos += len(self.SML_LIST_ENTRY_START)
+        if len(entry_starts) < 2:
+            return None
+
+        # cut in front of the incomplete last entry; step back further if that still fails
+        entries = None
+        for cut in reversed(entry_starts[1:]):
+            try:
+                entries = SmlFrame(bytes(payload[:cut])).get_obis()
+            except Exception:
+                entries = None
+            if entries:
+                break
+        if not entries:
+            return None
+
+        fresh_values = {}
+        for entry in entries:
+            last_entry = previous_values.get(entry.obis)
+            if last_entry is None or last_entry.unit != entry.unit or last_entry.scaler != entry.scaler:
+                return None
+            if type(entry.value) is not type(last_entry.value):
+                return None
+            if entry.unit == self.SML_UNIT_WH and isinstance(entry.value, Number):
+                step = entry.get_value() - last_entry.get_value()
+                if step < 0 or step > self.TRUNCATED_MAX_COUNTER_STEP_WH:
+                    return None
+            fresh_values[entry.obis] = entry
+
+        if not self.ignore_parse_errors:
+            _LOGGER.info(f"Truncated SML telegram ({len(payload)} bytes): used {len(fresh_values)} values, kept {len(previous_values) - len(fresh_values)} from the last telegram")
+        return [fresh_values.get(obis, last_entry) for obis, last_entry in previous_values.items()]
+
     async def mode_03_read_sml(self, payload: bytes, retry_count: int, log_payload: bool):
         # for whatever reason, the data that can be read from the TibberPulse Webserver is
         # not always valid! [I guess there is an issue with an internal buffer in the webserver
@@ -707,6 +770,11 @@ class TibberLocalBridge:
         try:
             sml_frame = stream.get_frame()
             if sml_frame is None:
+                salvaged_list = self._salvage_truncated_sml(payload)
+                if salvaged_list is not None:
+                    await self._finalize_sml_list(salvaged_list)
+                    return
+
                 if not self.ignore_parse_errors:
                     _LOGGER.info(f"Bytes missing - payload: {payload}")
                 # check if we should retry...
