@@ -918,7 +918,7 @@ class TibberLocalBridge:
             if self.url_metrics is None:
                 await self.check_and_apply_fw_version()
             _LOGGER.debug(f"updated_tibber_metrics_if_needed(): request: {self.url_metrics}")
-            async with self.web_session.get(self.url_metrics, headers=self.REQ_HEADERS_BASIC_AUTH, ssl=False, timeout=10.0) as res:
+            async with self.web_session.get(self.url_metrics, headers=self._req_headers_single_request(), ssl=False, timeout=10.0) as res:
                 res.raise_for_status()
                 try:
                     self._metrics_data = await res.json()
@@ -947,9 +947,14 @@ class TibberLocalBridge:
             except Exception as exc:
                 _LOGGER.debug(f"updated_tibber_metrics_if_needed(): battery monitor update failed: {type(exc).__name__} - {exc}")
 
+    def _req_headers_single_request(self) -> dict:
+        # The bridge has only a few connection slots and may close the (otherwise silent) websocket
+        # to free one. The regular polls therefore don't keep their connection open after the reply.
+        return {**self.REQ_HEADERS_BASIC_AUTH, "Connection": "close"}
+
     async def updated_tibber_nodes_if_needed(self, log_payload: bool = False):
         # The diagnostics coordinator owns the interval, serialization and failures.
-        async with self.web_session.get(self.url_metadata, headers=self.REQ_HEADERS_BASIC_AUTH, ssl=False, timeout=10.0) as res:
+        async with self.web_session.get(self.url_metadata, headers=self._req_headers_single_request(), ssl=False, timeout=10.0) as res:
             res.raise_for_status()
             nodes = await res.json()
         if not isinstance(nodes, list):

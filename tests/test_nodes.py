@@ -57,6 +57,7 @@ def test_diagnostics_continue_during_meter_silence_without_restoring_availabilit
         assert len(c.publications) == 1
         assert c.bridge.web_session.get.call_args.args[0].endswith("/nodes.json")
         assert c.bridge.web_session.get.call_args.kwargs["timeout"] == 10
+        assert c.bridge.web_session.get.call_args.kwargs["headers"]["Connection"] == "close"
     asyncio.run(scenario())
 
 

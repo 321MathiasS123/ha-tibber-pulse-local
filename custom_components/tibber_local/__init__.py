@@ -88,6 +88,9 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: Final = [Platform.BINARY_SENSOR, Platform.SWITCH, Platform.LIGHT, Platform.SENSOR]
 WEBSOCKET_WATCHDOG_INTERVAL: Final = timedelta(seconds=10)
+# a websocket the bridge closes after it ran for a while is reopened at once instead of at the next watchdog tick
+WEBSOCKET_RECONNECT_DELAY: Final = 1
+WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME: Final = 30
 MASKED_KEYS: Final = ("host", "password", "api_token")
 
 def mask_map(d: dict) -> dict:
@@ -447,6 +450,19 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             except BaseException as ex:
                 _LOGGER.info(f"_check_for_ws_task_and_cancel_if_running(): Watchdog: websocket connect task cancel failed: {type(ex).__name__} - {ex}")
 
+    def _ws_task_finished(self, task) -> None:
+        """Reopen the websocket right away when the bridge closed one that had been running for a while."""
+        if task is not self._a_task or task.cancelled():
+            return
+        if getattr(self, "_stopped", False) or not self.bridge.ws_supported:
+            return
+        lifetime = time.monotonic() - getattr(self, "_a_task_started", time.monotonic())
+        if lifetime < WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME:
+            # a connection that failed fast is left to the regular watchdog tick (no reconnect storm)
+            return
+        _LOGGER.info(f"_ws_task_finished(): websocket closed after {int(lifetime)} s - reconnecting in {WEBSOCKET_RECONNECT_DELAY} s")
+        async_call_later(self.hass, WEBSOCKET_RECONNECT_DELAY, self._async_watchdog_check)
+
     async def _async_watchdog_check(self, *_):
         """Reconnect the websocket if it fails."""
         if not self.bridge.ws_supported:
@@ -463,6 +479,8 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                 _LOGGER.info(f"_async_watchdog_check(): Watchdog: websocket connect required")
                 self._a_task = self._config_entry.async_create_background_task(self.hass, self.bridge.ws_connect(), "ws_connection")
                 if self._a_task is not None:
+                    self._a_task_started = time.monotonic()
+                    self._a_task.add_done_callback(self._ws_task_finished)
                     _LOGGER.debug(f"_async_watchdog_check(): Watchdog: task created {self._a_task.get_coro()}")
                     # since the new tibber FW websocket is so flaky, we must have implemented
                     # a check, if aiohttp client is supported, we must extend the delay from 10 to

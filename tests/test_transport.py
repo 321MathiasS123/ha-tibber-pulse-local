@@ -1,5 +1,6 @@
 """Raw stream cleanup when connection setup, reads, or shutdown fail."""
 import asyncio
+import time
 import ast
 from datetime import timedelta
 from types import SimpleNamespace
@@ -135,21 +136,24 @@ def watchdog():
     tree = ast.parse((SOURCE / "__init__.py").read_text())
     coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                        and node.name == "TibberLocalDataUpdateCoordinator")
-    method_names = {"_check_for_ws_task_and_cancel_if_running", "_async_watchdog_check"}
+    method_names = {"_check_for_ws_task_and_cancel_if_running", "_async_watchdog_check", "_ws_task_finished"}
     methods = [node for node in coordinator.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                and node.name in method_names]
-    interval = next(node for node in tree.body if isinstance(node, ast.AnnAssign)
-                    and isinstance(node.target, ast.Name) and node.target.id == "WEBSOCKET_WATCHDOG_INTERVAL")
-    namespace = {"_LOGGER": Mock(), "async_call_later": Mock(), "Final": object, "timedelta": timedelta}
-    exec(compile(ast.Module(body=[interval, *methods], type_ignores=[]), "__init__.py", "exec"), namespace)
+    constant_names = {"WEBSOCKET_WATCHDOG_INTERVAL", "WEBSOCKET_RECONNECT_DELAY", "WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME"}
+    constants = [node for node in tree.body if isinstance(node, ast.AnnAssign)
+                 and isinstance(node.target, ast.Name) and node.target.id in constant_names]
+    namespace = {"_LOGGER": Mock(), "async_call_later": Mock(), "Final": object, "timedelta": timedelta, "time": time}
+    exec(compile(ast.Module(body=[*constants, *methods], type_ignores=[]), "__init__.py", "exec"), namespace)
     assert namespace["WEBSOCKET_WATCHDOG_INTERVAL"] == timedelta(seconds=10)
     current = SimpleNamespace(
-        _a_task=None, hass=object(), stop_watchdog=Mock(), call_later_update_device_registry=Mock(),
+        _a_task=None, _stopped=False, hass=object(), stop_watchdog=Mock(), call_later_update_device_registry=Mock(),
         bridge=SimpleNamespace(ws_supported=True, ws_connected=False,
                                ws_check_last_update=Mock(return_value=True), ws_connect=AsyncMock()),
     )
     current._check_for_ws_task_and_cancel_if_running = lambda: namespace["_check_for_ws_task_and_cancel_if_running"](current)
-    current._async_watchdog_check = lambda: namespace["_async_watchdog_check"](current)
+    current._async_watchdog_check = lambda *_: namespace["_async_watchdog_check"](current)
+    current._ws_task_finished = lambda task: namespace["_ws_task_finished"](current, task)
+    current.call_later = namespace["async_call_later"]
     current._config_entry = SimpleNamespace(async_create_background_task=Mock(
         side_effect=lambda hass, coroutine, name: asyncio.create_task(coroutine)))
     return current
@@ -310,4 +314,57 @@ def test_cancellation_during_probe_close_does_not_start_another_connection(clien
         with pytest.raises(asyncio.CancelledError):
             await task
         b.ws_connect_2026_09.assert_not_awaited()
+    asyncio.run(scenario())
+
+
+def _fast_reconnects(watchdog):
+    return [c for c in watchdog.call_later.call_args_list if c.args[1] == 1]
+
+
+@pytest.mark.parametrize("lifetime,cancel,stopped,expected", [
+    (113, False, False, 1),   # bridge closed a connection that ran ~2 minutes: reopen after 1 s
+    (5, False, False, 0),     # failed fast: leave it to the 10 s watchdog (no reconnect storm)
+    (113, True, False, 0),    # cancelled by us (stale check / shutdown)
+    (113, False, True, 0),    # integration stopped
+])
+def test_closed_websocket_is_reopened_at_once(watchdog, lifetime, cancel, stopped, expected):
+    async def scenario():
+        release = asyncio.Event()
+
+        async def connection():
+            await release.wait()
+
+        watchdog.bridge.ws_connect.side_effect = connection
+        await watchdog._async_watchdog_check()
+        task = watchdog._a_task
+        watchdog._a_task_started = time.monotonic() - lifetime
+        watchdog._stopped = stopped
+        if cancel:
+            task.cancel()
+        else:
+            release.set()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0)
+        assert len(_fast_reconnects(watchdog)) == expected
+        if expected:
+            watchdog.bridge.ws_connected = False
+            await _fast_reconnects(watchdog)[0].args[2]()
+            assert watchdog._a_task is not task
+            assert watchdog._config_entry.async_create_background_task.call_count == 2
+            await watchdog._a_task
+    asyncio.run(scenario())
+
+
+def test_only_the_current_task_triggers_a_reconnect(watchdog):
+    async def scenario():
+        old = asyncio.create_task(asyncio.sleep(0))
+        await old
+        watchdog._a_task_started = time.monotonic() - 300
+        watchdog._a_task = asyncio.create_task(asyncio.Event().wait())
+        watchdog._ws_task_finished(old)
+        assert _fast_reconnects(watchdog) == []
+        watchdog._a_task.cancel()
     asyncio.run(scenario())
