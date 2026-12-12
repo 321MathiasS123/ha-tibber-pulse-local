@@ -440,3 +440,31 @@ def test_metrics_completion_waits_for_next_real_meter_frame_to_publish(push_setu
         assert c.data[push_setup.namespace["METRICS_KEY"]] == {"voltage": 3}
         await b._ws_cancel_metrics_update()
     asyncio.run(scenario())
+
+
+def test_silent_stream_counts_as_dead_after_twelve_seconds(push_setup):
+    b = push_setup.make().bridge
+    b._ws_LAST_UPDATE = 100
+    push_setup.clock.now = 111.5
+    assert b.ws_check_last_update()
+    push_setup.clock.now = 112.5
+    assert not b.ws_check_last_update()
+
+
+def test_reconnect_without_data_falls_back_to_fifty_seconds(push_setup):
+    b = push_setup.make().bridge
+    b._ws_LAST_UPDATE = 100
+    push_setup.clock.now = 113
+    assert not b.ws_check_last_update()
+    b.ws_mark_forced_reconnect()
+    b._ws_LAST_UPDATE = 114  # the new connection stamps its start, but no telegram follows
+    push_setup.clock.now = 140
+    assert b.ws_check_last_update()
+    push_setup.clock.now = 165
+    assert not b.ws_check_last_update()
+    # once telegrams flow again for a while, the short limit is back
+    b._ws_LAST_UPDATE = 130
+    push_setup.clock.now = 141
+    assert b.ws_check_last_update()
+    push_setup.clock.now = 143
+    assert not b.ws_check_last_update()

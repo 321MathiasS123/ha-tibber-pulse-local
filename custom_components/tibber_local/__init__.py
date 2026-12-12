@@ -91,6 +91,9 @@ WEBSOCKET_WATCHDOG_INTERVAL: Final = timedelta(seconds=10)
 # a websocket the bridge closes after it ran for a while is reopened at once instead of at the next watchdog tick
 WEBSOCKET_RECONNECT_DELAY: Final = 1
 WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME: Final = 30
+# a stream this quiet gets an extra look at the moment it would count as dead
+WEBSOCKET_QUIET_AFTER: Final = 5
+WEBSOCKET_STALE_CHECK_MARGIN: Final = 0.2
 MASKED_KEYS: Final = ("host", "password", "api_token")
 
 def mask_map(d: dict) -> dict:
@@ -489,8 +492,28 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             else:
                 _LOGGER.debug(f"_async_watchdog_check(): Watchdog: websocket is connected")
                 if not self.bridge.ws_check_last_update():
+                    self.bridge.ws_mark_forced_reconnect()
                     self._check_for_ws_task_and_cancel_if_running()
                     async_call_later(self.hass, 5, self.call_later_update_device_registry)
+                else:
+                    self._schedule_stale_check()
+
+    def _schedule_stale_check(self) -> None:
+        """Look again when a quiet stream would count as dead, instead of waiting for the next watchdog tick."""
+        age = self.bridge.ws_seconds_since_update()
+        remaining = self.bridge.ws_stale_limit() - age
+        if age < WEBSOCKET_QUIET_AFTER or remaining >= WEBSOCKET_WATCHDOG_INTERVAL.total_seconds():
+            return
+        pending = getattr(self, "_stale_check_cancel", None)
+        if pending is not None:
+            pending()
+        self._stale_check_cancel = async_call_later(self.hass, max(remaining, 0) + WEBSOCKET_STALE_CHECK_MARGIN, self._async_stale_check)
+
+    async def _async_stale_check(self, *_) -> None:
+        self._stale_check_cancel = None
+        if getattr(self, "_stopped", False):
+            return
+        await self._async_watchdog_check()
 
     async def init_on_load(self, use_websocket: bool = False):
         if self.device_id is not None and len(str(self.device_id)) > 0:

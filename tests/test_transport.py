@@ -136,10 +136,12 @@ def watchdog():
     tree = ast.parse((SOURCE / "__init__.py").read_text())
     coordinator = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                        and node.name == "TibberLocalDataUpdateCoordinator")
-    method_names = {"_check_for_ws_task_and_cancel_if_running", "_async_watchdog_check", "_ws_task_finished"}
+    method_names = {"_check_for_ws_task_and_cancel_if_running", "_async_watchdog_check", "_ws_task_finished",
+                    "_schedule_stale_check", "_async_stale_check"}
     methods = [node for node in coordinator.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                and node.name in method_names]
-    constant_names = {"WEBSOCKET_WATCHDOG_INTERVAL", "WEBSOCKET_RECONNECT_DELAY", "WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME"}
+    constant_names = {"WEBSOCKET_WATCHDOG_INTERVAL", "WEBSOCKET_RECONNECT_DELAY", "WEBSOCKET_FAST_RECONNECT_MIN_LIFETIME",
+                      "WEBSOCKET_QUIET_AFTER", "WEBSOCKET_STALE_CHECK_MARGIN"}
     constants = [node for node in tree.body if isinstance(node, ast.AnnAssign)
                  and isinstance(node.target, ast.Name) and node.target.id in constant_names]
     namespace = {"_LOGGER": Mock(), "async_call_later": Mock(), "Final": object, "timedelta": timedelta, "time": time}
@@ -148,11 +150,15 @@ def watchdog():
     current = SimpleNamespace(
         _a_task=None, _stopped=False, hass=object(), stop_watchdog=Mock(), call_later_update_device_registry=Mock(),
         bridge=SimpleNamespace(ws_supported=True, ws_connected=False,
-                               ws_check_last_update=Mock(return_value=True), ws_connect=AsyncMock()),
+                               ws_check_last_update=Mock(return_value=True), ws_connect=AsyncMock(),
+                               ws_seconds_since_update=Mock(return_value=0.0), ws_stale_limit=Mock(return_value=12),
+                               ws_mark_forced_reconnect=Mock()),
     )
     current._check_for_ws_task_and_cancel_if_running = lambda: namespace["_check_for_ws_task_and_cancel_if_running"](current)
     current._async_watchdog_check = lambda *_: namespace["_async_watchdog_check"](current)
     current._ws_task_finished = lambda task: namespace["_ws_task_finished"](current, task)
+    current._schedule_stale_check = lambda: namespace["_schedule_stale_check"](current)
+    current._async_stale_check = lambda *_: namespace["_async_stale_check"](current)
     current.call_later = namespace["async_call_later"]
     current._config_entry = SimpleNamespace(async_create_background_task=Mock(
         side_effect=lambda hass, coroutine, name: asyncio.create_task(coroutine)))
@@ -367,4 +373,44 @@ def test_only_the_current_task_triggers_a_reconnect(watchdog):
         watchdog._ws_task_finished(old)
         assert _fast_reconnects(watchdog) == []
         watchdog._a_task.cancel()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("age, expected_delay", [(2.0, None), (4.9, None), (7.0, 5.2), (11.5, 0.7)])
+def test_quiet_stream_gets_a_look_when_it_would_count_as_dead(watchdog, age, expected_delay):
+    async def scenario():
+        later = watchdog.call_later
+        later.reset_mock()
+        watchdog.bridge.ws_connected = True
+        watchdog.bridge.ws_seconds_since_update.return_value = age
+        await watchdog._async_watchdog_check()
+        watchdog.bridge.ws_mark_forced_reconnect.assert_not_called()
+        if expected_delay is None:
+            later.assert_not_called()
+        else:
+            later.assert_called_once()
+            assert later.call_args.args[1] == pytest.approx(expected_delay)
+    asyncio.run(scenario())
+
+
+def test_stale_stream_is_marked_and_cancelled(watchdog):
+    async def scenario():
+        watchdog.bridge.ws_connected = True
+        watchdog.bridge.ws_check_last_update.return_value = False
+        watchdog._a_task = asyncio.create_task(asyncio.Event().wait())
+        await watchdog._async_watchdog_check()
+        watchdog.bridge.ws_mark_forced_reconnect.assert_called_once()
+        with pytest.raises(asyncio.CancelledError):
+            await watchdog._a_task
+    asyncio.run(scenario())
+
+
+def test_extra_look_does_nothing_after_unload(watchdog):
+    async def scenario():
+        watchdog._stopped = True
+        watchdog.bridge.ws_connected = True
+        watchdog.bridge.ws_check_last_update.return_value = False
+        await watchdog._async_stale_check()
+        watchdog.bridge.ws_mark_forced_reconnect.assert_not_called()
+        watchdog._config_entry.async_create_background_task.assert_not_called()
     asyncio.run(scenario())

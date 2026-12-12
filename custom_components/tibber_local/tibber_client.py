@@ -107,6 +107,11 @@ class TibberLocalBridge:
     SML_LIST_ENTRY_START: Final = b'\x77\x07\x01'
     SML_UNIT_WH: Final = 30
     TRUNCATED_MAX_COUNTER_STEP_WH: Final = 1000.0
+    # The Pulse sends a telegram about every 3 s. The Bridge sometimes stops sending on an
+    # open websocket without closing it; 12 s of silence (four missed telegrams) counts as dead.
+    WS_STALE_AFTER_S: Final = 12
+    # After a forced reconnect that brought no data yet, wait as long as the original code did.
+    WS_STALE_RETRY_AFTER_S: Final = 50
 
     def obis_hex_from_parts(obis_src: list, do_log_output: bool) -> str | None:
         """Convert the regex parts 'a-b:c.d.e*f' into the 12 char hex OBIS code smllib expects."""
@@ -245,6 +250,7 @@ class TibberLocalBridge:
         self.ws_reader = None
         self.ws_writer = None
         self._ws_LAST_UPDATE = 0
+        self._ws_forced_reconnect_at = 0
         self._ws_debounced_update_task: asyncio.Task | None = None
         self._ws_metrics_task: asyncio.Task | None = None
         self._ws_LAST_NEW_DATA_NOTIFY = 0
@@ -1701,10 +1707,24 @@ class TibberLocalBridge:
         except BaseException as e:
             _LOGGER.error(f"ws_close_and_prepare_to_terminate(): Error: {type(e).__name__} - {e}")
 
+    def ws_seconds_since_update(self) -> float:
+        return time.time() - self._ws_LAST_UPDATE
+
+    def ws_stale_limit(self) -> float:
+        """Seconds without a websocket message after which the stream counts as dead."""
+        if self._ws_forced_reconnect_at and self._ws_LAST_UPDATE - self._ws_forced_reconnect_at < self.WS_STALE_AFTER_S:
+            # the last forced reconnect has not brought a steady stream yet: do not hammer the bridge
+            return self.WS_STALE_RETRY_AFTER_S
+        return self.WS_STALE_AFTER_S
+
+    def ws_mark_forced_reconnect(self) -> None:
+        self._ws_forced_reconnect_at = time.time()
+
     def ws_check_last_update(self) -> bool:
-        if self._ws_LAST_UPDATE + 50 > time.time():
-            _LOGGER.debug(f"ws_check_last_update(): all good! [last update: {int(time.time()-self._ws_LAST_UPDATE)} sec ago]")
+        age = self.ws_seconds_since_update()
+        if age < self.ws_stale_limit():
+            _LOGGER.debug(f"ws_check_last_update(): all good! [last update: {int(age)} sec ago]")
             return True
         else:
-            _LOGGER.info(f"ws_check_last_update(): force reconnect...")
+            _LOGGER.info(f"ws_check_last_update(): no data for {int(age)} s - force reconnect...")
             return False
