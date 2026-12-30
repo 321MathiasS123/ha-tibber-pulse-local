@@ -41,12 +41,14 @@ from .const import (
     MANUFACTURE,
 
     CONF_NODE_NUMBER,
+    CONF_BATTERY_TYPE,
     CONF_USE_POLLING,
     CONF_WRITE_CONSOLE,
     CONF_IGNORE_READING_ERRORS,
 
     DEFAULT_USE_POLLING,
     DEFAULT_SCAN_INTERVAL,
+    DEFAULT_BATTERY_TYPE,
     MODE_3_SML_1_04,
 
     CONFIG_VERSION,
@@ -70,15 +72,15 @@ from .const import (
     IR_METRICS_2026_09,
     HUB_METRICS_2026_09,
     CLASSIC_HUB_METRIC_MAP,
-    BATTERY_MIN_VOLTS,
-    BATTERY_MAX_VOLTS,
+    BATTERY_PROFILES,
+    BATTERY_PROFILE_KEY_CURVE,
+    BATTERY_PROFILE_KEY_LOW_THRESHOLD,
     BATTERY_LEVEL_ESTIMATED,
-    BATTERY_LOW_THRESHOLD,
     BATTERY_LOW_TIMEOUT,
     EVENT_BATTERY_LOW,
     CONSOLE_STORE_DELAY_SECONDS,
 
-    BRIGDE_LIGHT_KEY,
+    BRIDGE_LIGHT_KEY,
     BRIDGE_WEBSERVER_KEY,
 )
 from .entity import CustomFriendlyNameEntity
@@ -272,7 +274,6 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry):
             else:
                 config_entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, coordinator.start_watchdog))
 
-        config_entry.async_on_unload(config_entry.add_update_listener(entry_update_listener))
         _LOGGER.info(f"async_setup_entry(): integration setup complete for {config_entry.entry_id}")
         return True
 
@@ -289,17 +290,13 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry):
 
             # check if the current removed config_entry has added
             # the WebServer toggle or the LED light
-            if hass.data[DOMAIN].get(BRIDGE_WEBSERVER_KEY) == config_entry.entry_id:
+            if hass.data[DOMAIN].get(BRIDGE_WEBSERVER_KEY, 'no-id') == config_entry.entry_id:
                 hass.data[DOMAIN].pop(BRIDGE_WEBSERVER_KEY)
 
-            if hass.data[DOMAIN].get(BRIGDE_LIGHT_KEY) == config_entry.entry_id:
-                hass.data[DOMAIN].pop(BRIGDE_LIGHT_KEY)
+            if hass.data[DOMAIN].get(BRIDGE_LIGHT_KEY, 'no-id') == config_entry.entry_id:
+                hass.data[DOMAIN].pop(BRIDGE_LIGHT_KEY)
 
     return unload_ok
-
-async def entry_update_listener(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
-    _LOGGER.debug(f"entry_update_listener(): called for entry: {config_entry.entry_id}")
-    await hass.config_entries.async_reload(config_entry.entry_id)
 
 
 class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
@@ -332,13 +329,13 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             # ignore parse errors is only in the OPTIONS (not part of the initial setup)
             ignore_parse_errors = bool(config_entry.data.get(CONF_IGNORE_READING_ERRORS, False))
 
-            write_console = bool(config_entry.data.get(CONF_WRITE_CONSOLE, False))
+            self.allow_console_writes = bool(config_entry.data.get(CONF_WRITE_CONSOLE, False))
 
             # when the console can be accessed and if there i a working API-Token we
             # can add a toggle for the build-in WebServer - allow to toggle it OFF
-            self.buildin_webserver_toggle = False
-            if the_token is not None and len(the_token) > 0 and write_console:
-                self.buildin_webserver_toggle = True
+            self.support_buildin_webserver_toggle = False
+            if the_token is not None and len(the_token) > 0 and self.allow_console_writes:
+                self.support_buildin_webserver_toggle = True
 
             # the communication_mode is not "adjustable" via the options - it will be only set during the
             # initial configuration phase - so we read it from the config_entry.data ONLY!
@@ -347,12 +344,10 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             self.bridge = TibberLocalBridge(host=self._host, api_token=the_token, pwd=the_pwd,
                                             websession=async_get_clientsession(hass), node_num=self.node_num,
                                             com_mode=com_mode, options={"ignore_parse_errors": ignore_parse_errors,
-                                                                        "allow_console_writes": write_console},
+                                                                        "allow_console_writes": self.allow_console_writes},
                                             coordinator=self)
 
             self.name = config_entry.title
-            self._config_entry = config_entry
-
             self._watchdog = None
             self._a_task = None
             self._meter_timeout_unsub = None
@@ -362,10 +357,13 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             self._device_info = None
             self._device_info_model_raw = None
             self._update_device_registry_is_running = False
+            self._device_registry_update_timer = None
 
-            # currently the main differences in the new FW are in the metadata handling
-            # calling self.bridge.check_and_apply_fw_version() will evaluate if the NEW
-            # fw is active
+            # for our internal battery monitor - we will use a timer to avoid multiple notifications in a short time
+            battery_type = config_entry.data.get(CONF_BATTERY_TYPE, DEFAULT_BATTERY_TYPE)
+            battery_profile = BATTERY_PROFILES.get(battery_type, BATTERY_PROFILES[DEFAULT_BATTERY_TYPE])
+            self._battery_curve = battery_profile[BATTERY_PROFILE_KEY_CURVE]
+            self._battery_low_threshold: float = battery_profile[BATTERY_PROFILE_KEY_LOW_THRESHOLD]
             self._battery_low_timer: asyncio.TimerHandle | None = None
             self._battery_low_notified = False
             self._battery_voltage: float | None = None
@@ -373,7 +371,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             self._integration_update_interval_in_seconds = int(config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
             self._meter_max_age = 2 * self._integration_update_interval_in_seconds
             update_interval = None if self._use_websocket_in_config else timedelta(seconds=self._integration_update_interval_in_seconds)
-            super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=update_interval)
+            super().__init__(hass, _LOGGER, config_entry=config_entry, name=DOMAIN, update_interval=update_interval)
             self.nodes_coordinator = DataUpdateCoordinator(
                 hass, _LOGGER, config_entry=config_entry, name=f"{DOMAIN}_nodes",
                 update_interval=timedelta(seconds=120), update_method=self._async_update_nodes,
@@ -386,11 +384,23 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         return {NODES_KEY: self.bridge._nodes_data,
                 INTERNAL: {INTERNAL_UPDATING: await self.bridge.is_datastream_alive()}}
 
+    @callback
+    def schedule_device_registry_update(self, delay: float = 5) -> None:
+        if self._device_registry_update_timer is not None:
+            return
+        if self._update_device_registry_is_running:
+            return
+        self._device_registry_update_timer = async_call_later(self.hass, delay, self.call_later_update_device_registry)
+
     async def call_later_update_device_registry(self, now:Any):
         if not self._update_device_registry_is_running:
             self._update_device_registry_is_running = True
             try:
-                _LOGGER.debug(f"call_later_update_device_registry(): called with '{now}'")
+                if self._device_info is None:
+                    _LOGGER.info(f"call_later_update_device_registry(): skipping cause _device_info is None")
+                    return
+
+                _LOGGER.info(f"call_later_update_device_registry(): called with '{now}'")
                 if self._use_websocket_in_config:
                     if self.hass is not None:
                         a_device_reg = device_reg.async_get(self.hass)
@@ -413,7 +423,9 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             except BaseException as ex:
                 _LOGGER.warning(f"call_later_update_device_registry(): failed: {type(ex).__name__} - {ex}")
 
-            self._update_device_registry_is_running = False
+            finally:
+                self._device_registry_update_timer = None
+                self._update_device_registry_is_running = False
 
     # Callable[[Event], Any]
     # def __call__(self, evt: Event) -> bool:
@@ -432,10 +444,10 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
 
             self._device_info_model_raw = f"Tibber Pulse+Bridge {used_protocol}"
             self._device_info =  {
-                "identifiers": {(DOMAIN, self._host, (self._config_entry.title if self.use_conf_entry_title_in_ids else self.device_id))},
+                "identifiers": {(DOMAIN, self._host, (self.config_entry.title if self.use_conf_entry_title_in_ids else self.device_id))},
                 "name": a_name,
                 "model": f"{self._device_info_model_raw}",
-                "sw_version": f"{self._config_entry.data.get(CONF_ID, '-unknown-')}",
+                "sw_version": f"{self.config_entry.data.get(CONF_ID, '-unknown-')}",
                 "manufacturer": MANUFACTURE,
             }
         return self._device_info
@@ -456,7 +468,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         if hasattr(self, "_watchdog") and self._watchdog is not None:
             self._watchdog()
             self._watchdog = None
-            async_call_later(self.hass, 5, self.call_later_update_device_registry)
+            self.schedule_device_registry_update(5)
 
     def _cancel_meter_timeout(self):
         if self._meter_timeout_unsub is not None:
@@ -525,7 +537,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                 if self._a_task is not None and not self._a_task.done():
                     return
                 _LOGGER.info(f"_async_watchdog_check(): Watchdog: websocket connect required")
-                self._a_task = self._config_entry.async_create_background_task(self.hass, self.bridge.ws_connect(), "ws_connection")
+                self._a_task = self.config_entry.async_create_background_task(self.hass, self.bridge.ws_connect(), "ws_connection")
                 if self._a_task is not None:
                     self._a_task_started = time.monotonic()
                     self._a_task.add_done_callback(self._ws_task_finished)
@@ -533,13 +545,13 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                     # since the new tibber FW websocket is so flaky, we must have implemented
                     # a check, if aiohttp client is supported, we must extend the delay from 10 to
                     # 25 seconds in order to be sure, that our tests have passed...
-                    async_call_later(self.hass, 25, self.call_later_update_device_registry)
+                    self.schedule_device_registry_update(25)
             else:
                 _LOGGER.debug(f"_async_watchdog_check(): Watchdog: websocket is connected")
                 if not self.bridge.ws_check_last_update():
                     self.bridge.ws_mark_forced_reconnect()
                     self._check_for_ws_task_and_cancel_if_running()
-                    async_call_later(self.hass, 5, self.call_later_update_device_registry)
+                    self.schedule_device_registry_update(5)
                 else:
                     self._schedule_stale_check()
 
@@ -581,7 +593,8 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
 
         # we must check if the new FW is active (and we must use the adjusted URLs
         _LOGGER.debug(f"init_on_load(): check the working URLs")
-        await self.bridge.check_and_apply_fw_version()
+        if not await self.bridge.check_and_apply_fw_version():
+            return False
 
         self._use_classic = self.bridge.use_classic
 
@@ -796,8 +809,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
                 # special handling for self-calculated battery level ESTIMATE
                 bat_volts = self._get_metric_value_internal(BATTERY_VOLTAGE_NODE_KEY)
                 if bat_volts and isinstance(bat_volts, Number):
-                    ratio = (bat_volts - BATTERY_MIN_VOLTS) / (BATTERY_MAX_VOLTS - BATTERY_MIN_VOLTS)
-                    return round(max(0.0, min(1.0, ratio)) * 100)
+                    return self._estimate_battery_pct(float(bat_volts), self._battery_curve)
             else:
                 return self._get_metric_value_internal(tag.key)
 
@@ -828,6 +840,20 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
             if voltage is not None:
                 self.hass.loop.call_soon_threadsafe(self._async_check_battery_voltage, voltage)
 
+    @staticmethod
+    def _estimate_battery_pct(voltage: float, curve: tuple[tuple[float, int], ...]) -> int:
+        if voltage >= curve[0][0]:
+            return curve[0][1]
+        if voltage <= curve[-1][0]:
+            return curve[-1][1]
+
+        for (v_hi, pct_hi), (v_lo, pct_lo) in zip(curve, curve[1:]):
+            if voltage >= v_lo:
+                ratio = (voltage - v_lo) / (v_hi - v_lo)
+                return round(pct_lo + ratio * (pct_hi - pct_lo))
+
+        return curve[-1][1]
+
     @callback
     def _async_check_battery_voltage(self, voltage: float | None) -> None:
         """Monitor battery voltage and schedule a low-battery event."""
@@ -841,23 +867,23 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         self._battery_voltage = voltage
 
         # Battery recovered
-        if voltage >= BATTERY_LOW_THRESHOLD:
+        if voltage >= self._battery_low_threshold:
             self._async_reset_battery_monitor()
             return
 
         # Already notified during this low-battery episode
         if self._battery_low_notified:
-            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - already notified during this low-battery episode")
+            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{self._battery_low_threshold}' - already notified during this low-battery episode")
             return
 
         # Timer already running
         if self._battery_low_timer is not None:
-            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - timer already running")
+            _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{self._battery_low_threshold}' - timer already running")
             return
 
         # Start monitoring
         self._battery_low_timer = self.hass.loop.call_later(BATTERY_LOW_TIMEOUT, self._async_battery_timer_expired)
-        _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{BATTERY_LOW_THRESHOLD}' - starting timer for {BATTERY_LOW_TIMEOUT} seconds")
+        _LOGGER.debug(f"_async_check_battery_voltage(): voltage '{voltage}' is below threshold '{self._battery_low_threshold}' - starting timer for {BATTERY_LOW_TIMEOUT} seconds")
 
     @callback
     def _async_battery_timer_expired(self) -> None:
@@ -866,18 +892,18 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         self._battery_low_timer = None
         voltage = self._battery_voltage
 
-        if voltage is None or voltage >= BATTERY_LOW_THRESHOLD:
-            _LOGGER.debug(f"_async_battery_timer_expired(): voltage '{voltage}' is above threshold '{BATTERY_LOW_THRESHOLD}' - not firing event")
+        if voltage is None or voltage >= self._battery_low_threshold:
+            _LOGGER.debug(f"_async_battery_timer_expired(): voltage '{voltage}' is above threshold '{self._battery_low_threshold}' - not firing event")
             return
 
         self._battery_low_notified = True
         self.hass.bus.async_fire(
             EVENT_BATTERY_LOW,
             {
-                "entry_id": self._config_entry.entry_id,
-                "config_entry_id": self._config_entry.entry_id,
+                "entry_id": self.config_entry.entry_id,
+                "config_entry_id": self.config_entry.entry_id,
                 "voltage": voltage,
-                "threshold": BATTERY_LOW_THRESHOLD,
+                "threshold": self._battery_low_threshold,
                 "duration": BATTERY_LOW_TIMEOUT,
             },
         )
@@ -889,7 +915,7 @@ class TibberLocalDataUpdateCoordinator(DataUpdateCoordinator):
         if self._battery_low_timer is not None:
             self._battery_low_timer.cancel()
             self._battery_low_timer = None
-            _LOGGER.debug(f"_async_reset_battery_monitor(): voltage '{self._battery_voltage}' is above threshold '{BATTERY_LOW_THRESHOLD}' - resetting battery monitor")
+            _LOGGER.debug(f"_async_reset_battery_monitor(): voltage '{self._battery_voltage}' is above threshold '{self._battery_low_threshold}' - resetting battery monitor")
 
         self._battery_low_notified = False
 
@@ -915,7 +941,7 @@ class TibberLocalEntity(CustomFriendlyNameEntity):
 
     @property
     def device_info(self) -> dict:
-        # "hw_version": self.coordinator._config_entry.data.get(CONF_DEV_NAME, self.coordinator._config_entry.data.get(CONF_DEV_NAME)),
+        # "hw_version": self.coordinator.config_entry.data.get(CONF_DEV_NAME, self.coordinator.config_entry.data.get(CONF_DEV_NAME)),
         return self._tibber_coordinator.get_device_info()
 
     @property

@@ -36,11 +36,12 @@ CONFIG_VERSION: Final = 2
 CONFIG_MINOR_VERSION: Final = 2
 
 CONF_NODE_NUMBER: Final = "node_num"
+CONF_BATTERY_TYPE: Final = "battery_type"
 CONF_USE_POLLING: Final = "use_polling"
 CONF_OBIS_CODES: Final = "obis_codes"
 CONF_WRITE_CONSOLE: Final = "write_console"
 CONF_IGNORE_READING_ERRORS: Final = "ignore_errors"
-DEFAULT_NODE_NUMBER: Final = 1
+DEFAULT_NODE_NUMBER: Final = -1
 
 MODE_UNKNOWN: Final = -1
 MODE_0_AutoScanMode: Final = 0
@@ -64,7 +65,7 @@ ENUM_MODES: Final = [
 
 ENUM_IMPLEMENTATIONS: Final = [MODE_3_SML_1_04, MODE_10_ImpressionsAmbient, MODE_99_PLAINTEXT]#, MODE_TIBBER_PARSER]
 
-BRIGDE_LIGHT_KEY: Final = "bridge_led_key"
+BRIDGE_LIGHT_KEY: Final = "bridge_led_key"
 BRIDGE_WEBSERVER_KEY: Final = "bridge_webserver_key"
 
 OBIS_DATA_KEY: Final = "obis_data"
@@ -112,13 +113,42 @@ IR_METRICS_2026_09: Final = "ir"
 HUB_METRICS_2026_09: Final = "hub"
 
 BATTERY_LEVEL_ESTIMATED: Final = "battery_estimated"
-# PURLY GUESSED VALUES!!
+BATTERY_TYPE_ALKALINE: Final = "alkaline_aa"
+BATTERY_TYPE_LITHIUM: Final = "lithium_aa"
+BATTERY_TYPE_NIMH: Final = "nimh_aa"
+DEFAULT_BATTERY_TYPE: Final = BATTERY_TYPE_ALKALINE
+ENUM_BATTERY_TYPES: Final = [
+    BATTERY_TYPE_ALKALINE,
+    BATTERY_TYPE_LITHIUM,
+    BATTERY_TYPE_NIMH,
+]
+
+# PURLY GUESSED VALUES!! (kept as default Alkaline AA reference)
 BATTERY_MAX_VOLTS: Final = 3.2
 BATTERY_MIN_VOLTS: Final = 2.4
 
 BATTERY_LOW_THRESHOLD: Final = 2.5         # min voltage...
 BATTERY_LOW_TIMEOUT: Final = 2 * 60 * 60   # 2 hours - we will not notify again if the battery is still low and the timer is running
 EVENT_BATTERY_LOW: Final = "tibber_local_battery_low"
+
+BATTERY_PROFILE_KEY_CURVE: Final = "curve"
+BATTERY_PROFILE_KEY_LOW_THRESHOLD: Final = "low_threshold"
+
+# Piecewise-linear discharge curves (pack voltage -> %) and low-battery thresholds per chemistry
+BATTERY_PROFILES: Final = {
+    BATTERY_TYPE_ALKALINE: {
+        BATTERY_PROFILE_KEY_CURVE: ((3.2, 100), (2.4, 0)),
+        BATTERY_PROFILE_KEY_LOW_THRESHOLD: 2.5,
+    },
+    BATTERY_TYPE_LITHIUM: {
+        BATTERY_PROFILE_KEY_CURVE: ((3.496, 100), (3.400, 20), (3.280, 8), (3.160, 0)),
+        BATTERY_PROFILE_KEY_LOW_THRESHOLD: 3.28,
+    },
+    BATTERY_TYPE_NIMH: {
+        BATTERY_PROFILE_KEY_CURVE: ((2.70, 100), (2.50, 80), (2.35, 20), (2.10, 0)),
+        BATTERY_PROFILE_KEY_LOW_THRESHOLD: 2.20,
+    },
+}
 
 # the content of the classic metrics node
 # "hub_attachments": {

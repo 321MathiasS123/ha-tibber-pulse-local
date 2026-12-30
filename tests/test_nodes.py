@@ -177,11 +177,14 @@ def test_entity_routing_keeps_diagnostics_available_during_meter_outage():
 def test_battery_estimate_clamps_and_preserves_missing_value(volts, expected):
     getter = extract_method("__init__.py", "TibberLocalDataUpdateCoordinator", "get_sensor_value", {
         "SensorTag": object, "NODES_KEY": "nodes", "METRICS_KEY": "metrics", "OBIS_DATA_KEY": "obis_data",
-        "BATTERY_LEVEL_ESTIMATED": "battery_estimated", "BATTERY_MIN_VOLTS": 2.4,
-        "BATTERY_MAX_VOLTS": 3.2, "Number": Number, "BATTERY_VOLTAGE_NODE_KEY": "node_battery_voltage",
+        "BATTERY_LEVEL_ESTIMATED": "battery_estimated",
+        "Number": Number, "BATTERY_VOLTAGE_NODE_KEY": "node_battery_voltage",
         "INTERNAL": "internal",
     })
-    c = SimpleNamespace(_get_metric_value_internal=lambda key: volts)
+    estimate = extract_method("__init__.py", "TibberLocalDataUpdateCoordinator", "_estimate_battery_pct", {})
+    estimate = getattr(estimate, "__func__", estimate)
+    c = SimpleNamespace(_get_metric_value_internal=lambda key: volts, _estimate_battery_pct=estimate,
+                        _battery_curve=((3.2, 100), (2.4, 0)))
     assert getter(c, SimpleNamespace(section="metrics", key="battery_estimated")) == expected
 
 

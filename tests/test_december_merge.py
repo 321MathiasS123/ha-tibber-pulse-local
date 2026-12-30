@@ -130,7 +130,7 @@ def test_battery_monitor_accepts_either_metadata_shape_and_cleans_up(push_setup,
 @pytest.mark.parametrize("ownership", [{}, {"web": "entry", "led": "entry"}, {"web": "other", "led": "other"}])
 def test_unload_with_optional_controls_missing_or_owned_elsewhere(ownership):
     ns = {"HomeAssistant": object, "ConfigEntry": object, "_LOGGER": Mock(),
-          "DOMAIN": "tibber_local", "PLATFORMS": [], "BRIDGE_WEBSERVER_KEY": "web", "BRIGDE_LIGHT_KEY": "led"}
+          "DOMAIN": "tibber_local", "PLATFORMS": [], "BRIDGE_WEBSERVER_KEY": "web", "BRIDGE_LIGHT_KEY": "led"}
     unload = load_function("__init__.py", "async_unload_entry", ns)
     c = SimpleNamespace(stop_watchdog=Mock(), bridge=SimpleNamespace(
         ws_console_close_and_prepare_to_terminate=AsyncMock(), ws_close_and_prepare_to_terminate=AsyncMock()))
@@ -148,13 +148,13 @@ def test_unload_with_optional_controls_missing_or_owned_elsewhere(ownership):
 def test_optional_controls_do_not_contact_console_by_default(push_setup, platform):
     c = push_setup.make()
     ns = {"HomeAssistant": object, "ConfigEntry": object, "DOMAIN": "tibber_local", "_LOGGER": Mock(),
-          "BRIGDE_LIGHT_KEY": "led", "BRIDGE_WEBSERVER_KEY": "web"}
+          "BRIDGE_LIGHT_KEY": "led", "BRIDGE_WEBSERVER_KEY": "web"}
     setup = load_function(platform, "async_setup_entry", ns)
     add = Mock()
     hass = SimpleNamespace(data={"tibber_local": {"entry": c}})
     asyncio.run(setup(hass, SimpleNamespace(entry_id="entry"), add))
     add.assert_not_called()
-    assert not c.bridge.allow_console_writes and not c.buildin_webserver_toggle
+    assert not c.bridge.allow_console_writes and not c.support_buildin_webserver_toggle
 
 
 @pytest.mark.parametrize("response", [None, "", "error code: 0x2\n$"])

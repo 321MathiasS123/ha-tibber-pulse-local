@@ -35,9 +35,12 @@ from .const import (
     DEFAULT_WRITE_CONSOLE,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_NODE_NUMBER,
+    DEFAULT_BATTERY_TYPE,
+    ENUM_BATTERY_TYPES,
     ENUM_IMPLEMENTATIONS,
     #MODE_TIBBER_PARSER,
     CONF_NODE_NUMBER,
+    CONF_BATTERY_TYPE,
     CONF_IGNORE_READING_ERRORS,
     CONF_USE_POLLING,
     CONF_WRITE_CONSOLE,
@@ -92,22 +95,46 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._default_write_console = DEFAULT_WRITE_CONSOLE
         self._default_scan_interval = DEFAULT_SCAN_INTERVAL
         self._default_node_number = DEFAULT_NODE_NUMBER
+        self._default_battery_type = DEFAULT_BATTERY_TYPE
         self._default_ignore_errors = False
         self._default_obis_codes = None
+        self._node_number = None
         self._node_device_id = None
 
     async def _test_connection_tibber_local(self, host, api_token, pwd, node_num):
         self._errors = {}
         self._node_device_id = None
+        self._node_number = None
         try:
-            bridge = TibberLocalBridge(host=host, api_token=api_token, pwd=pwd,
-                                       websession=async_get_clientsession(self.hass), node_num=node_num)
+            a_session = async_get_clientsession(self.hass)
+            bridge = TibberLocalBridge(host=host, api_token=api_token, pwd=pwd, websession=a_session, node_num=node_num)
             try:
                 # we MUST init the device_id
-                await bridge.get_eui_for_node()
-                if bridge.node_device_id is not None:
-                    _LOGGER.debug(f"_test_connection_tibber_local(): Found device_id: {bridge.node_device_id} for node: {node_num}")
+                a_status, a_resp_info = await bridge.get_eui_for_node()
+                if a_status == 401:
+                    self._errors[CONF_API_TOKEN] = "login_failed"
+                    self._errors[CONF_PASSWORD] = "login_failed"
+                    return False
+
+                elif a_status != 200:
+                    # all other issues here...
+                    self._errors[CONF_HOST] = "unknown_device"
+                    return False
+
+                # a_status == 200, so we have a valid device_id and node_num
+                if a_resp_info == "OK":
+                    # check if we have started with a node_num of -1 (auto-detect) - if so, then we must
+                    # set the node_num to the one that has been detected by the bridge
+                    _LOGGER.debug(f"_test_connection_tibber_local(): Found device_id: {bridge.node_device_id} for node: {bridge.node_number}")
+                    self._node_number = bridge.node_number
                     self._node_device_id = bridge.node_device_id
+
+                    # if we started th initial bridge in 'autodetect' mode...
+                    if (int(node_num) == -1) and (int(node_num) != int(self._node_number)):
+                        # we need to reinit the bridge with the correct node_num and device_id, since
+                        # we might have started with a node_num of -1 (auto-detect)
+                        bridge = TibberLocalBridge(host=host, api_token=api_token, pwd=pwd, websession=a_session, node_num=self._node_number)
+                        bridge.node_device_id = self._node_device_id
 
                     # # we might want to check, if "mode" is still required... of if the
                     # # 'meter_parser' module is installed, then this is obsolete since
@@ -180,6 +207,7 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._default_write_console = entry_data.get(CONF_WRITE_CONSOLE, DEFAULT_WRITE_CONSOLE)
         self._default_scan_interval = entry_data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
         self._default_node_number = entry_data.get(CONF_NODE_NUMBER, DEFAULT_NODE_NUMBER)
+        self._default_battery_type = entry_data.get(CONF_BATTERY_TYPE, DEFAULT_BATTERY_TYPE)
         self._default_ignore_errors = entry_data.get(CONF_IGNORE_READING_ERRORS, False)
         self._default_obis_codes = entry_data.get(CONF_OBIS_CODES, None)
         return await self.async_step_user()
@@ -200,7 +228,8 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             use_polling = user_input[CONF_USE_POLLING]
             write_console = user_input[CONF_WRITE_CONSOLE]
             scan = user_input[CONF_SCAN_INTERVAL]
-            node_num = user_input[CONF_NODE_NUMBER]
+            node_num = int(user_input[CONF_NODE_NUMBER])
+            battery_type = user_input.get(CONF_BATTERY_TYPE, DEFAULT_BATTERY_TYPE)
             ignore_errors = user_input[CONF_IGNORE_READING_ERRORS]
 
             if self.source != SOURCE_RECONFIGURE:
@@ -226,7 +255,8 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                               CONF_USE_POLLING: use_polling,
                               CONF_WRITE_CONSOLE: write_console,
                               CONF_SCAN_INTERVAL: scan,
-                              CONF_NODE_NUMBER: node_num,
+                              CONF_NODE_NUMBER: self._node_number,
+                              CONF_BATTERY_TYPE: battery_type,
                               CONF_IGNORE_READING_ERRORS: ignore_errors,
                               CONF_ID: self._serial,
                               CONF_DEVICE_ID: self._node_device_id,
@@ -256,7 +286,8 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                           CONF_USE_POLLING: self._default_use_polling,
                           CONF_WRITE_CONSOLE: self._default_write_console,
                           CONF_SCAN_INTERVAL: self._default_scan_interval,
-                          CONF_NODE_NUMBER: self._default_node_number,
+                          CONF_NODE_NUMBER: str(int(self._default_node_number)),
+                          CONF_BATTERY_TYPE: self._default_battery_type,
                           CONF_IGNORE_READING_ERRORS: self._default_ignore_errors}
 
         return self.async_show_form(
@@ -282,11 +313,20 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             unit_of_measurement=UnitOfTime.SECONDS,
                             mode=selector.NumberSelectorMode.BOX)),
                     probatio.Required(CONF_NODE_NUMBER):
-                        selector.NumberSelector(selector.NumberSelectorConfig(
-                            step=1,
-                            min=1,
-                            max=25,
-                            mode=selector.NumberSelectorMode.BOX)),
+                        selector.SelectSelector(selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(value=str(-1), label="Autodetect"),
+                                *[
+                                    selector.SelectOptionDict(value=str(i), label=f"Node {i}")
+                                    for i in range(1, 26)
+                                ],
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN)),
+                    probatio.Required(CONF_BATTERY_TYPE):
+                        selector.SelectSelector(selector.SelectSelectorConfig(
+                            options=ENUM_BATTERY_TYPES,
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                            translation_key=CONF_BATTERY_TYPE)),
                     probatio.Required(CONF_IGNORE_READING_ERRORS):
                         selector.BooleanSelector(),
                 }),

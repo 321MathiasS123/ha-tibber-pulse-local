@@ -37,7 +37,7 @@ from .const import (
     CONSOLE_PARAM_BRIGHT,
     CONSOLE_PARAM_COLOR,
     CONSOLE_PARAM_USECUSTOMCOLOR,
-    BRIGDE_LIGHT_KEY,
+    BRIDGE_LIGHT_KEY,
 )
 from .tibber_client import TibberConsoleError
 
@@ -63,12 +63,13 @@ def ha_to_device(value: int) -> int:
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
     coordinator: TibberLocalDataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
 
+    # when console writes are disabled, we don't create the bridge LED entity at all - it would be useless
     if not coordinator.bridge.allow_console_writes:
         return
 
     # the LED belongs to the bridge, not to a node - if multiple nodes are configured (one config
     # entry per node) we only create the LED once (for node 1)
-    if BRIGDE_LIGHT_KEY in hass.data[DOMAIN]:
+    if BRIDGE_LIGHT_KEY in hass.data[DOMAIN]:
         _LOGGER.debug(f"bridge LED: skipped since it's already added for another node")
         return
 
@@ -85,7 +86,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
         _LOGGER.warning(f"bridge LED: bridge console not reachable - entity will be created anyway: {err}")
 
     async_add_entities([a_light], update_before_add=False)
-    hass.data[DOMAIN][BRIGDE_LIGHT_KEY] = config_entry.entry_id
+    hass.data[DOMAIN][BRIDGE_LIGHT_KEY] = config_entry.entry_id
+
 
 class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity):
     _attr_translation_key = "bridge_led"
@@ -108,6 +110,11 @@ class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity)
     @property
     def device_info(self) -> dict:
         return self.coordinator.get_device_info()
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self._attr_available and super().available
 
     # ------------------------------------------------------------------------------------------
     # lifecycle
@@ -166,6 +173,10 @@ class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity)
     # commands
     # ------------------------------------------------------------------------------------------
     async def async_turn_on(self, **kwargs: Any) -> None:
+        if self.coordinator.allow_console_writes is False:
+            _LOGGER.info(f"bridge LED: console writes are disabled - ignoring turn_on() request with '{kwargs}'")
+            return False
+
         effect = kwargs.get(ATTR_EFFECT)
         rgb = kwargs.get(ATTR_RGB_COLOR)
         brightness = kwargs.get(ATTR_BRIGHTNESS)
@@ -202,12 +213,16 @@ class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity)
                     self._use_custom_color = True
                 self._last_color = color
         except (TibberConsoleError, ClientError, TimeoutError) as err:
-            raise HomeAssistantError(f"Could not set the bridge LED: {err}") from err
+            raise HomeAssistantError(f"bridge LED: Could not set the bridge LED: {err}") from err
 
         self.async_write_ha_state()
         self._schedule_store()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
+        if self.coordinator.allow_console_writes is False:
+            _LOGGER.info(f"bridge LED: console writes are disabled - ignoring turn_off() request with '{kwargs}'")
+            return False
+
         try:
             if self._use_custom_color and self._color not in (None, (0, 0, 0)):
                 self._last_color = self._color
@@ -218,7 +233,7 @@ class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity)
                 await self.bridge.console_param_set(CONSOLE_PARAM_USECUSTOMCOLOR, "TRUE")
                 self._use_custom_color = True
         except (TibberConsoleError, ClientError, TimeoutError) as err:
-            raise HomeAssistantError(f"Could not switch off the bridge LED: {err}") from err
+            raise HomeAssistantError(f"bridge LED: Could not switch off the bridge LED: {err}") from err
 
         self.async_write_ha_state()
         self._schedule_store()
@@ -255,7 +270,7 @@ class TibberBridgeLedLight(TibberLocalConsoleEntity, RestoreEntity, LightEntity)
                 self._attr_available = False
 
         except BaseException as err:
-            _LOGGER.info(f"led_read(): bridge LED could not read state from bridge console: {type(err).__name__} - {err}")
+            _LOGGER.info(f"status_read(): bridge LED could not read state from bridge console: {type(err).__name__} - {err}")
             self._attr_available = False
             if rethrow_on_error:
                 raise

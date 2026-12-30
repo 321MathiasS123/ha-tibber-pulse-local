@@ -93,7 +93,10 @@ def push_setup(client, monkeypatch):
         "NODE_METRIC_MAP_CLASSIC": {"node_battery_voltage": ["battery_voltage", "node_battery_voltage"]},
         "HUB_METRIC_PREFIX": "hub_", "NODE_METRICS_2026_09": "node", "IR_METRICS_2026_09": "ir",
         "HUB_METRICS_2026_09": "hub", "CLASSIC_HUB_METRIC_MAP": {},
-        "BATTERY_LOW_THRESHOLD": 2.5, "BATTERY_LOW_TIMEOUT": 7200,
+        "CONF_BATTERY_TYPE": "battery_type", "DEFAULT_BATTERY_TYPE": "alkaline_aa",
+        "BATTERY_PROFILE_KEY_CURVE": "curve", "BATTERY_PROFILE_KEY_LOW_THRESHOLD": "low_threshold",
+        "BATTERY_PROFILES": {"alkaline_aa": {"curve": ((3.2, 100), (2.4, 0)), "low_threshold": 2.5}},
+        "BATTERY_LOW_TIMEOUT": 7200,
         "EVENT_BATTERY_LOW": "tibber_local_battery_low",
         "UpdateFailed": type("UpdateFailed", (Exception,), {}),
         "TibberLocalBridge": client.TibberLocalBridge, "tibber_client": client,
@@ -400,7 +403,7 @@ def test_unload_removes_deferred_startup_listener(push_setup):
         hass.state = "starting"
         hass.config_entries.async_forward_entry_setups = AsyncMock()
         namespace.update(ConfigEntry=object, CoreState=SimpleNamespace(running="running"),
-                         mask_map=lambda value: value, PLATFORMS=["sensor"], entry_update_listener=Mock(),
+                         mask_map=lambda value: value, PLATFORMS=["sensor"],
                          TibberLocalDataUpdateCoordinator=lambda *args: c)
         tree = ast.parse((SOURCE / "__init__.py").read_text())
         setup = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)

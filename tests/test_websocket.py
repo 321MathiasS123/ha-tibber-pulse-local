@@ -240,8 +240,6 @@ def test_authentication_header_retains_existing_ascii_credentials(client):
     (200, '{"esp32_fw_v":null}', True),
     (200, '{"esp32_fw_v":"unknown"}', True),
     (200, '{"esp32_fw_v":1811}', True),
-    (200, 'invalid response', True),
-    (404, '{"esp32_fw_v":"1811-current"}', True),
 ])
 def test_firmware_response_selects_matching_endpoints(client, status, body, classic):
     response = SimpleNamespace(status=status, text=AsyncMock(return_value=body))
@@ -260,9 +258,39 @@ def test_firmware_response_selects_matching_endpoints(client, status, body, clas
     )
 
 
+@pytest.mark.parametrize("status,body", [(200, "invalid response"), (404, "{}"), (429, "")])
+def test_failed_firmware_check_never_settles_on_classic_urls(client, status, body):
+    def reply(status, body):
+        context = AsyncMock()
+        context.__aenter__.return_value = SimpleNamespace(status=status, text=AsyncMock(return_value=body))
+        return context
+
+    session = SimpleNamespace(get=Mock(side_effect=[reply(status, body), reply(200, '{"esp32_fw_v":"2064-x"}')]))
+    b = bridge(client, session)
+    assert asyncio.run(b.check_and_apply_fw_version()) is False
+    assert b.url_data is None
+    assert asyncio.run(b.check_and_apply_fw_version()) is True
+    assert b.url_data == "http://bridge.test/node_data.json?node_id=1"
+
+
+@pytest.mark.parametrize("nodes,number,eui,result", [
+    ([{"node_id": 3, "eui": "AABB"}], 3, "aabb", (200, "OK")),
+    ([{"node_id": 1, "eui": "AA"}, {"node_id": 3, "eui": "BB"}], 1, "aa", (200, "OK")),
+    ([], 1, None, (200, "ERR_NO-VALID-NODE-FOUND")),
+])
+def test_node_autodetect(client, nodes, number, eui, result):
+    context = AsyncMock()
+    context.__aenter__.return_value = SimpleNamespace(status=200, raise_for_status=Mock(), json=AsyncMock(return_value=nodes))
+    b = bridge(client, SimpleNamespace(get=Mock(return_value=context)))
+    b.node_number = -1
+    b.node_device_id = None
+    assert asyncio.run(b.get_eui_for_node()) == result
+    assert (b.node_number, b.node_device_id) == (number, eui)
+
+
 def test_release_metadata_and_source_syntax():
     manifest = json.loads((SOURCE / "manifest.json").read_text())
-    assert manifest["version"] == "2026.12.4.5"
+    assert manifest["version"] == "2026.12.8.1"
     assert manifest["domain"] == "tibber_local"
     assert manifest["requirements"] == ["smllib>=1.7"]
     for path in SOURCE.rglob("*.py"):

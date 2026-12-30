@@ -148,7 +148,7 @@ def watchdog():
     exec(compile(ast.Module(body=[*constants, *methods], type_ignores=[]), "__init__.py", "exec"), namespace)
     assert namespace["WEBSOCKET_WATCHDOG_INTERVAL"] == timedelta(seconds=10)
     current = SimpleNamespace(
-        _a_task=None, _stopped=False, hass=object(), stop_watchdog=Mock(), call_later_update_device_registry=Mock(),
+        _a_task=None, _stopped=False, hass=object(), stop_watchdog=Mock(), schedule_device_registry_update=Mock(),
         bridge=SimpleNamespace(ws_supported=True, ws_connected=False,
                                ws_check_last_update=Mock(return_value=True), ws_connect=AsyncMock(),
                                ws_seconds_since_update=Mock(return_value=0.0), ws_stale_limit=Mock(return_value=12),
@@ -160,7 +160,7 @@ def watchdog():
     current._schedule_stale_check = lambda: namespace["_schedule_stale_check"](current)
     current._async_stale_check = lambda *_: namespace["_async_stale_check"](current)
     current.call_later = namespace["async_call_later"]
-    current._config_entry = SimpleNamespace(async_create_background_task=Mock(
+    current.config_entry = SimpleNamespace(async_create_background_task=Mock(
         side_effect=lambda hass, coroutine, name: asyncio.create_task(coroutine)))
     return current
 
@@ -182,7 +182,7 @@ def test_watchdog_leaves_pending_probe_running_across_ticks(watchdog):
         assert watchdog._a_task is original
         assert not original.done()
         assert original.cancelling() == 0
-        watchdog._config_entry.async_create_background_task.assert_called_once()
+        watchdog.config_entry.async_create_background_task.assert_called_once()
         original.cancel()
         with pytest.raises(asyncio.CancelledError):
             await original
@@ -198,7 +198,7 @@ def test_watchdog_reconnects_disconnected_stream(watchdog, has_finished_task):
         previous = watchdog._a_task
         await watchdog._async_watchdog_check()
         assert watchdog._a_task is not previous
-        watchdog._config_entry.async_create_background_task.assert_called_once()
+        watchdog.config_entry.async_create_background_task.assert_called_once()
         await watchdog._a_task
         watchdog.bridge.ws_connect.assert_awaited_once()
     asyncio.run(scenario())
@@ -227,12 +227,12 @@ def test_watchdog_waits_for_stale_stream_cleanup_before_reconnecting(watchdog):
         await closing.wait()
         await watchdog._async_watchdog_check()
         assert watchdog._a_task is old_task
-        watchdog._config_entry.async_create_background_task.assert_not_called()
+        watchdog.config_entry.async_create_background_task.assert_not_called()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await old_task
         await watchdog._async_watchdog_check()
-        watchdog._config_entry.async_create_background_task.assert_called_once()
+        watchdog.config_entry.async_create_background_task.assert_called_once()
         await watchdog._a_task
     asyncio.run(scenario())
 
@@ -359,7 +359,7 @@ def test_closed_websocket_is_reopened_at_once(watchdog, lifetime, cancel, stoppe
             watchdog.bridge.ws_connected = False
             await _fast_reconnects(watchdog)[0].args[2]()
             assert watchdog._a_task is not task
-            assert watchdog._config_entry.async_create_background_task.call_count == 2
+            assert watchdog.config_entry.async_create_background_task.call_count == 2
             await watchdog._a_task
     asyncio.run(scenario())
 
@@ -412,5 +412,5 @@ def test_extra_look_does_nothing_after_unload(watchdog):
         watchdog.bridge.ws_check_last_update.return_value = False
         await watchdog._async_stale_check()
         watchdog.bridge.ws_mark_forced_reconnect.assert_not_called()
-        watchdog._config_entry.async_create_background_task.assert_not_called()
+        watchdog.config_entry.async_create_background_task.assert_not_called()
     asyncio.run(scenario())
