@@ -24,7 +24,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import selector
 from homeassistant.util import slugify
 
-from . import TibberLocalDataUpdateCoordinator
+from . import TibberLocalDataUpdateCoordinator, async_adopt_replaced_pulse
 from .const import (
     DOMAIN,
     DEFAULT_NAME,
@@ -238,6 +238,8 @@ class TibberLocalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                     self._abort_if_unique_id_configured()
                     if self.source == SOURCE_RECONFIGURE:
+                        # a replaced Pulse has another EUI - keep the existing entities (and their history)
+                        async_adopt_replaced_pulse(self.hass, self._get_reconfigure_entry(), host, self._node_device_id)
                         return self.async_update_reload_and_abort(entry=self._get_reconfigure_entry(), data=a_data)
                     else:
                         return self.async_create_entry(title=name, data=a_data)

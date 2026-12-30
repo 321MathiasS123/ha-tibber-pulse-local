@@ -196,6 +196,51 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry):
 
     return True
 
+@callback
+def async_adopt_replaced_pulse(hass: HomeAssistant, config_entry: ConfigEntry, new_host: str, new_device_id: str) -> int:
+    """Hand entities and device over to a replacement Pulse, so that their history continues.
+
+    The unique_ids and the device identifier contain the EUI of the Pulse. Without this step
+    a reconfiguration to other hardware would create a second set of entities.
+    """
+    old_device_id = config_entry.data.get(CONF_DEVICE_ID, None)
+    old_host = config_entry.data.get(CONF_HOST, None)
+    if not old_device_id or not new_device_id:
+        return 0
+
+    moved = 0
+    if old_device_id.lower() != new_device_id.lower():
+        old_prefix = f"tibber_local_uid_{old_device_id}_".lower()
+        new_prefix = f"tibber_local_uid_{new_device_id}_".lower()
+        registry = entity_registry.async_get(hass)
+        entities = [e for e in entity_registry.async_entries_for_config_entry(registry, config_entry.entry_id) if e.platform == DOMAIN]
+        # the domain belongs to the key: a sensor and a binary_sensor may share a unique_id
+        in_use = {(e.entity_id.split(".")[0], e.unique_id) for e in entities}
+        for a_entity in entities:
+            if not a_entity.unique_id.startswith(old_prefix):
+                continue
+            new_unique_id = new_prefix + a_entity.unique_id.removeprefix(old_prefix)
+            if (a_entity.entity_id.split(".")[0], new_unique_id) in in_use:
+                _LOGGER.warning(f"async_adopt_replaced_pulse(): {a_entity.entity_id} not moved, {new_unique_id} already exists")
+                continue
+            registry.async_update_entity(a_entity.entity_id, new_unique_id=new_unique_id)
+            moved += 1
+
+    old_identifier = (DOMAIN, old_host, old_device_id)
+    new_identifier = (DOMAIN, new_host, new_device_id)
+    if old_identifier != new_identifier:
+        a_device_reg = device_reg.async_get(hass)
+        devices = device_reg.async_entries_for_config_entry(a_device_reg, config_entry.entry_id)
+        if not any(new_identifier in d.identifiers for d in devices):
+            for a_device in devices:
+                if old_identifier in a_device.identifiers:
+                    a_device_reg.async_update_device(a_device.id, new_identifiers=(set(a_device.identifiers) - {old_identifier}) | {new_identifier})
+
+    if moved:
+        _LOGGER.warning(f"async_adopt_replaced_pulse(): Pulse {old_device_id} replaced by {new_device_id}: {moved} entities moved, history continues")
+    return moved
+
+
 async def async_setup(hass: HomeAssistant, config: dict):
     return True
 
